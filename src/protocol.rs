@@ -1,0 +1,647 @@
+//! Agent Client Protocol (ACP) JSON-RPC 2.0 DTOs and `EngineEvent` → `session/update` mapping
+//! (RFC-0001 §4.4 Slot 6).
+
+use oms_contracts::{
+    ContentBlock, EffectLifecycleState, EngineEvent, HostUiRequest, ProviderFinishReason,
+    ToolOutcome,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use thiserror::Error;
+
+/// JSON-RPC version string mandated by JSON-RPC 2.0.
+pub const JSONRPC_VERSION: &str = "2.0";
+
+/// ACP protocol version spoken by this frontend.
+pub const ACP_PROTOCOL_VERSION: u32 = 1;
+
+/// Maximum JSON-RPC newline-delimited frame size accepted by [`crate::server::AcpServer`] (2 MiB).
+pub const MAX_ACP_LINE_BYTES: usize = 2 * 1024 * 1024;
+
+// Standard JSON-RPC 2.0 & ACP error codes.
+pub const ERR_PARSE: i32 = -32700;
+pub const ERR_INVALID_REQUEST: i32 = -32600;
+pub const ERR_METHOD_NOT_FOUND: i32 = -32601;
+pub const ERR_INVALID_PARAMS: i32 = -32602;
+pub const ERR_INTERNAL: i32 = -32603;
+pub const ERR_REQUEST_CANCELLED: i32 = -32800;
+
+/// Errors raised during ACP JSON-RPC framing or session method execution.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum AcpError {
+    #[error("JSON-RPC error ({code}): {message}")]
+    Rpc { code: i32, message: String },
+
+    #[error("session not found: {0}")]
+    SessionNotFound(String),
+
+    #[error("ACP server not initialized; call `initialize` first")]
+    NotInitialized,
+
+    #[error("frame exceeds maximum size ({size} > {max} bytes)")]
+    FrameTooLarge { size: usize, max: usize },
+
+    #[error("I/O error: {0}")]
+    Io(String),
+
+    #[error("invalid parameters: {0}")]
+    InvalidParams(String),
+}
+
+impl AcpError {
+    pub fn to_json_rpc_error(&self) -> JsonRpcError {
+        match self {
+            Self::Rpc { code, message } => JsonRpcError {
+                code: *code,
+                message: message.clone(),
+                data: None,
+            },
+            Self::SessionNotFound(id) => JsonRpcError {
+                code: ERR_INVALID_PARAMS,
+                message: format!("session not found: {id}"),
+                data: None,
+            },
+            Self::NotInitialized => JsonRpcError {
+                code: ERR_INVALID_REQUEST,
+                message: self.to_string(),
+                data: None,
+            },
+            Self::FrameTooLarge { .. } => JsonRpcError {
+                code: ERR_INVALID_REQUEST,
+                message: self.to_string(),
+                data: None,
+            },
+            Self::InvalidParams(msg) => JsonRpcError {
+                code: ERR_INVALID_PARAMS,
+                message: msg.clone(),
+                data: None,
+            },
+            Self::Io(msg) => JsonRpcError {
+                code: ERR_INTERNAL,
+                message: msg.clone(),
+                data: None,
+            },
+        }
+    }
+}
+
+/// JSON-RPC 2.0 request/response identifier.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum JsonRpcId {
+    Number(i64),
+    String(String),
+}
+
+/// JSON-RPC 2.0 error object.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JsonRpcError {
+    pub code: i32,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
+}
+
+/// Inbound JSON-RPC 2.0 request or notification.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JsonRpcRequest {
+    pub jsonrpc: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<JsonRpcId>,
+    pub method: String,
+    #[serde(default)]
+    pub params: Value,
+}
+
+/// Outbound JSON-RPC 2.0 response.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JsonRpcResponse {
+    pub jsonrpc: String,
+    pub id: JsonRpcId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<JsonRpcError>,
+}
+
+impl JsonRpcResponse {
+    pub fn ok(id: JsonRpcId, result: Value) -> Self {
+        Self {
+            jsonrpc: JSONRPC_VERSION.to_owned(),
+            id,
+            result: Some(result),
+            error: None,
+        }
+    }
+
+    pub fn err(id: JsonRpcId, error: JsonRpcError) -> Self {
+        Self {
+            jsonrpc: JSONRPC_VERSION.to_owned(),
+            id,
+            result: None,
+            error: Some(error),
+        }
+    }
+}
+
+/// Outbound JSON-RPC 2.0 notification (no `id`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JsonRpcNotification {
+    pub jsonrpc: String,
+    pub method: String,
+    pub params: Value,
+}
+
+impl JsonRpcNotification {
+    pub fn new(method: impl Into<String>, params: Value) -> Self {
+        Self {
+            jsonrpc: JSONRPC_VERSION.to_owned(),
+            method: method.into(),
+            params,
+        }
+    }
+}
+
+/// IDE client filesystem capabilities advertised during `initialize`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpFsCapabilities {
+    #[serde(default)]
+    pub read_text_file: bool,
+    #[serde(default)]
+    pub write_text_file: bool,
+}
+
+/// IDE client capabilities advertised during `initialize`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpClientCapabilities {
+    #[serde(default)]
+    pub fs: AcpFsCapabilities,
+    #[serde(default)]
+    pub terminal: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientInfo {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentInfo {
+    pub name: String,
+    pub version: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptCapabilities {
+    pub embedded_context: bool,
+    pub image: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpAgentCapabilities {
+    pub load_session: bool,
+    pub fork_session: bool,
+    pub steering: bool,
+    pub prompt_capabilities: PromptCapabilities,
+}
+
+impl Default for AcpAgentCapabilities {
+    fn default() -> Self {
+        Self {
+            load_session: true,
+            fork_session: true,
+            steering: true,
+            prompt_capabilities: PromptCapabilities {
+                embedded_context: true,
+                image: false,
+            },
+        }
+    }
+}
+
+/// Parameters for `initialize`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InitializeParams {
+    #[serde(default)]
+    pub protocol_version: Option<u32>,
+    #[serde(default)]
+    pub client_capabilities: AcpClientCapabilities,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_info: Option<ClientInfo>,
+}
+
+/// Result for `initialize`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InitializeResult {
+    pub protocol_version: u32,
+    pub agent_info: AgentInfo,
+    pub agent_capabilities: AcpAgentCapabilities,
+}
+
+/// Parameters for `session/new`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewSessionParams {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub mcp_servers: Vec<Value>,
+}
+
+/// Result for `session/new`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewSessionResult {
+    pub session_id: String,
+    pub branch_id: u64,
+    pub lease_epoch: u64,
+}
+
+/// Parameters for `session/load`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadSessionParams {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+}
+
+/// Result for `session/load`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadSessionResult {
+    pub session_id: String,
+    pub branch_id: u64,
+    pub lease_epoch: u64,
+    pub loaded: bool,
+}
+
+/// Parameters for `session/fork`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForkSessionParams {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_branch_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+/// Result for `session/fork`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ForkSessionResult {
+    pub session_id: String,
+    pub parent_session_id: String,
+    pub branch_id: u64,
+    pub lease_epoch: u64,
+}
+
+/// Content item inside `session/prompt`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum AcpPromptContent {
+    Text { text: String },
+    Resource { uri: String, text: String },
+}
+
+/// Parameters for `session/prompt`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub prompt: Vec<AcpPromptContent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+impl PromptParams {
+    /// Extract combined user prompt text across structured content blocks and fallback `text`.
+    pub fn combined_text(&self) -> String {
+        let mut parts = Vec::new();
+        for item in &self.prompt {
+            match item {
+                AcpPromptContent::Text { text } => parts.push(text.as_str()),
+                AcpPromptContent::Resource { text, .. } => parts.push(text.as_str()),
+            }
+        }
+        if let Some(t) = &self.text {
+            if !t.is_empty() {
+                parts.push(t.as_str());
+            }
+        }
+        parts.join("\n")
+    }
+}
+
+/// Result for `session/prompt`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PromptResult {
+    pub stop_reason: String,
+    pub run_id: u64,
+    pub turn_id: u64,
+}
+
+/// Parameters for `_session/steering`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SteeringParams {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<u64>,
+    pub text: String,
+}
+
+/// Result for `_session/steering`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SteeringResult {
+    pub accepted: bool,
+    pub session_id: String,
+    pub run_id: u64,
+}
+
+/// Parameters for `session/cancel`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CancelParams {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Result for `session/cancel`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CancelResult {
+    pub cancelled: bool,
+    pub session_id: String,
+}
+
+/// ACP text chunk inside `agent_message_chunk` `session/update` notifications.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AcpTextChunk {
+    #[serde(rename = "type")]
+    pub kind: String,
+    pub text: String,
+}
+
+/// Typed ACP `session/update` payload variants mapped from `oms_contracts::EngineEvent`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "sessionUpdate", rename_all = "snake_case")]
+pub enum SessionUpdate {
+    SessionReady {
+        branch_id: u64,
+        lease_epoch: u64,
+    },
+    TurnStarted {
+        run_id: u64,
+        turn_id: u64,
+    },
+    AgentMessageChunk {
+        content: AcpTextChunk,
+    },
+    ToolCall {
+        #[serde(rename = "toolCallId")]
+        tool_call_id: String,
+        title: String,
+        status: String,
+    },
+    ToolCallUpdate {
+        #[serde(rename = "toolCallId")]
+        tool_call_id: String,
+        status: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        bytes_processed: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total_bytes: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        details: Option<Value>,
+        #[serde(default)]
+        is_error: bool,
+    },
+    TurnCompleted {
+        run_id: u64,
+        turn_id: u64,
+        stop_reason: String,
+    },
+    HostUiRequest {
+        request: HostUiRequest,
+    },
+    Warning {
+        code: String,
+        message: String,
+    },
+    Error {
+        code: String,
+        message: String,
+    },
+}
+
+/// Envelope for ACP `session/update` notifications.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionUpdateNotification {
+    pub session_id: String,
+    pub update: SessionUpdate,
+}
+
+fn lifecycle_to_acp_status(state: EffectLifecycleState) -> &'static str {
+    match state {
+        EffectLifecycleState::Proposed
+        | EffectLifecycleState::Prepared
+        | EffectLifecycleState::Authorized
+        | EffectLifecycleState::DispatchCommitted => "pending",
+        EffectLifecycleState::Dispatched => "in_progress",
+        EffectLifecycleState::Completed | EffectLifecycleState::Recorded => "completed",
+        EffectLifecycleState::Failed
+        | EffectLifecycleState::Denied
+        | EffectLifecycleState::Cancelled
+        | EffectLifecycleState::OutcomeUnknown => "failed",
+    }
+}
+
+fn finish_reason_to_stop_reason(reason: ProviderFinishReason) -> &'static str {
+    match reason {
+        ProviderFinishReason::Stop => "end_turn",
+        ProviderFinishReason::ToolCalls => "tool_use",
+        ProviderFinishReason::Length => "max_tokens",
+        ProviderFinishReason::ContentFilter => "content_filter",
+        ProviderFinishReason::Refusal => "refusal",
+        ProviderFinishReason::Cancelled => "cancelled",
+        ProviderFinishReason::Error => "error",
+    }
+}
+
+/// Deterministically map an [`oms_contracts::EngineEvent`] into an ACP `session/update` notification.
+pub fn map_engine_event_to_acp(
+    session_id: &str,
+    event: &EngineEvent,
+) -> SessionUpdateNotification {
+    let update = match event {
+        EngineEvent::SessionReady {
+            branch_id,
+            lease_epoch,
+            ..
+        } => SessionUpdate::SessionReady {
+            branch_id: branch_id.as_u64(),
+            lease_epoch: lease_epoch.as_u64(),
+        },
+        EngineEvent::TurnStarted {
+            run_id, turn_id, ..
+        } => SessionUpdate::TurnStarted {
+            run_id: run_id.as_u64(),
+            turn_id: turn_id.as_u64(),
+        },
+        EngineEvent::AssistantTextDelta { delta, .. } => SessionUpdate::AgentMessageChunk {
+            content: AcpTextChunk {
+                kind: "text".to_owned(),
+                text: delta.clone(),
+            },
+        },
+        EngineEvent::ToolCallStatus {
+            logical_call_id,
+            tool_name,
+            state,
+            ..
+        } => SessionUpdate::ToolCall {
+            tool_call_id: logical_call_id.to_string(),
+            title: tool_name.clone(),
+            status: lifecycle_to_acp_status(*state).to_owned(),
+        },
+        EngineEvent::ToolProgress(progress) => SessionUpdate::ToolCallUpdate {
+            tool_call_id: progress.logical_call_id.to_string(),
+            status: "in_progress".to_owned(),
+            message: Some(progress.message.clone()),
+            bytes_processed: progress.bytes_processed,
+            total_bytes: progress.total_bytes,
+            details: None,
+            is_error: false,
+        },
+        EngineEvent::ToolCallFinished { result, .. } => match &result.outcome {
+            ToolOutcome::Completed { output } => {
+                let text = output
+                    .content_blocks
+                    .iter()
+                    .filter_map(|b| match b {
+                        ContentBlock::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                SessionUpdate::ToolCallUpdate {
+                    tool_call_id: result.logical_call_id.to_string(),
+                    status: if output.is_error {
+                        "failed".to_owned()
+                    } else {
+                        "completed".to_owned()
+                    },
+                    message: if text.is_empty() { None } else { Some(text) },
+                    bytes_processed: None,
+                    total_bytes: None,
+                    details: if output.details_json.is_null() {
+                        None
+                    } else {
+                        Some(output.details_json.clone())
+                    },
+                    is_error: output.is_error,
+                }
+            }
+            ToolOutcome::Failed {
+                error_code,
+                message,
+                retryable,
+            } => SessionUpdate::ToolCallUpdate {
+                tool_call_id: result.logical_call_id.to_string(),
+                status: "failed".to_owned(),
+                message: Some(format!("{error_code}: {message}")),
+                bytes_processed: None,
+                total_bytes: None,
+                details: Some(json!({ "retryable": retryable })),
+                is_error: true,
+            },
+            ToolOutcome::Denied {
+                reason,
+                hard_denial,
+            } => SessionUpdate::ToolCallUpdate {
+                tool_call_id: result.logical_call_id.to_string(),
+                status: "failed".to_owned(),
+                message: Some(format!("denied: {reason}")),
+                bytes_processed: None,
+                total_bytes: None,
+                details: Some(json!({ "hard_denial": hard_denial })),
+                is_error: true,
+            },
+            ToolOutcome::Cancelled {
+                reason,
+                non_execution_proven,
+            } => SessionUpdate::ToolCallUpdate {
+                tool_call_id: result.logical_call_id.to_string(),
+                status: "failed".to_owned(),
+                message: Some(format!("cancelled: {reason}")),
+                bytes_processed: None,
+                total_bytes: None,
+                details: Some(json!({ "non_execution_proven": non_execution_proven })),
+                is_error: false,
+            },
+            ToolOutcome::OutcomeUnknown {
+                reason,
+                last_observed_state,
+            } => SessionUpdate::ToolCallUpdate {
+                tool_call_id: result.logical_call_id.to_string(),
+                status: "failed".to_owned(),
+                message: Some(format!("outcome_unknown: {reason}")),
+                bytes_processed: None,
+                total_bytes: None,
+                details: Some(json!({ "last_observed_state": format!("{last_observed_state:?}") })),
+                is_error: true,
+            },
+        },
+        EngineEvent::TurnCompleted {
+            run_id,
+            turn_id,
+            finish_reason,
+            ..
+        } => SessionUpdate::TurnCompleted {
+            run_id: run_id.as_u64(),
+            turn_id: turn_id.as_u64(),
+            stop_reason: finish_reason_to_stop_reason(*finish_reason).to_owned(),
+        },
+        EngineEvent::HostUiRequested(req) => SessionUpdate::HostUiRequest {
+            request: req.clone(),
+        },
+        EngineEvent::Warning { code, message } => SessionUpdate::Warning {
+            code: code.clone(),
+            message: message.clone(),
+        },
+        EngineEvent::Error { code, message } => SessionUpdate::Error {
+            code: code.clone(),
+            message: message.clone(),
+        },
+    };
+
+    SessionUpdateNotification {
+        session_id: session_id.to_owned(),
+        update,
+    }
+}
