@@ -194,6 +194,40 @@ impl AcpPermissionGate {
         req: &ApprovalRequest,
     ) -> ApprovalDecision {
         let now = now_unix_ms();
+
+        // Bind the IDE response strictly to the exact pending `approval_id` (`R16`).
+        let camel_id = raw.get("approvalId").and_then(Value::as_str);
+        let snake_id = raw.get("approval_id").and_then(Value::as_str);
+        let response_approval_id = match (camel_id, snake_id) {
+            (Some(a), Some(b)) if a != b => {
+                return ApprovalDecision::Denied {
+                    reason: "malformed IDE permission response: conflicting `approvalId` and `approval_id` (fail-closed)"
+                        .to_owned(),
+                    hard_denial: false,
+                    decided_at_unix_ms: now,
+                };
+            }
+            (Some(id), _) | (_, Some(id)) => id,
+            (None, None) => {
+                return ApprovalDecision::Denied {
+                    reason: "malformed IDE permission response: missing `approvalId` (fail-closed)"
+                        .to_owned(),
+                    hard_denial: false,
+                    decided_at_unix_ms: now,
+                };
+            }
+        };
+        if response_approval_id != req.approval_id {
+            return ApprovalDecision::Denied {
+                reason: format!(
+                    "mismatched IDE permission approval_id `{response_approval_id}` (expected `{}`; fail-closed)",
+                    req.approval_id
+                ),
+                hard_denial: false,
+                decided_at_unix_ms: now,
+            };
+        }
+
         let Some(outcome_obj) = raw.get("outcome").and_then(Value::as_object) else {
             return ApprovalDecision::Denied {
                 reason: "malformed IDE permission response: missing `outcome` object (fail-closed)"
@@ -501,6 +535,11 @@ impl AcpClientBridge {
         required: &CapabilitySet,
         cap_name: &'static str,
     ) -> Result<(), AcpBridgeError> {
+        if matches!(required.resource_scope, ResourceScope::Empty)
+            || matches!(self.effective_caps.resource_scope, ResourceScope::Empty)
+        {
+            return Err(AcpBridgeError::CapabilityDenied(cap_name));
+        }
         if !required.flags.subset_of(&self.effective_caps.flags) {
             return Err(AcpBridgeError::CapabilityDenied(cap_name));
         }

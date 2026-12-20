@@ -71,17 +71,46 @@ impl<B: AcpSessionBackend> AcpServer<B> {
 
     /// Serve newline-delimited JSON-RPC 2.0 requests from `reader` until EOF,
     /// writing responses and `session/update` notifications strictly to `writer`.
+    ///
+    /// Spawns `session/prompt` turns onto tracked per-session background tasks wired to a
+    /// serialized outbound `mpsc` writer channel so incoming `session/cancel` and
+    /// `_session/steering` frames are dispatched concurrently while a prompt is in flight.
     pub async fn serve<R, W>(&mut self, mut reader: R, writer: W) -> Result<(), AcpError>
     where
         R: AsyncBufRead + Unpin + Send,
         W: AsyncWrite + Unpin + Send + 'static,
+        B: 'static,
     {
-        let writer = Arc::new(Mutex::new(writer));
+        let (out_tx, mut out_rx) = mpsc::channel::<String>(256);
+        let writer_task = tokio::spawn(async move {
+            let mut writer = writer;
+            while let Some(payload) = out_rx.recv().await {
+                writer
+                    .write_all(payload.as_bytes())
+                    .await
+                    .map_err(|e| AcpError::Io(e.to_string()))?;
+                writer
+                    .flush()
+                    .await
+                    .map_err(|e| AcpError::Io(e.to_string()))?;
+            }
+            Ok::<(), AcpError>(())
+        });
+
+        let mut active_prompts: BTreeMap<String, tokio::task::JoinHandle<()>> = BTreeMap::new();
         let mut line = String::new();
+        let mut read_err: Option<AcpError> = None;
 
         loop {
             line.clear();
-            let bytes_read = read_bounded_line(&mut reader, &mut line, MAX_ACP_LINE_BYTES).await?;
+            let bytes_read =
+                match read_bounded_line(&mut reader, &mut line, MAX_ACP_LINE_BYTES).await {
+                    Ok(n) => n,
+                    Err(err) => {
+                        read_err = Some(err);
+                        break;
+                    }
+                };
             if bytes_read == 0 {
                 break;
             }
@@ -101,7 +130,7 @@ impl<B: AcpSessionBackend> AcpServer<B> {
                             data: None,
                         },
                     );
-                    write_json_line(&writer, &err_resp).await?;
+                    send_json_line(&out_tx, &err_resp).await?;
                     continue;
                 }
             };
@@ -116,25 +145,104 @@ impl<B: AcpSessionBackend> AcpServer<B> {
                             data: None,
                         },
                     );
-                    write_json_line(&writer, &err_resp).await?;
+                    send_json_line(&out_tx, &err_resp).await?;
                 }
                 continue;
             }
 
-            let response = self.dispatch(req, Arc::clone(&writer)).await;
+            // Reap finished per-session prompt tasks.
+            active_prompts.retain(|_, handle| !handle.is_finished());
+
+            if req.method == "session/prompt" {
+                let id = req.id.clone();
+                if !self.initialized {
+                    if let Some(req_id) = id {
+                        let resp = JsonRpcResponse::err(
+                            req_id,
+                            AcpError::NotInitialized.to_json_rpc_error(),
+                        );
+                        send_json_line(&out_tx, &resp).await?;
+                    }
+                    continue;
+                }
+
+                let params = match parse_params::<PromptParams>(req.params) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        if let Some(req_id) = id {
+                            let resp = JsonRpcResponse::err(req_id, err);
+                            send_json_line(&out_tx, &resp).await?;
+                        }
+                        continue;
+                    }
+                };
+
+                let sid = params.session_id.clone();
+                if active_prompts
+                    .get(&sid)
+                    .is_some_and(|handle| !handle.is_finished())
+                {
+                    if let Some(req_id) = id {
+                        let resp = JsonRpcResponse::err(
+                            req_id,
+                            JsonRpcError {
+                                code: ERR_INVALID_REQUEST,
+                                message: format!(
+                                    "a prompt turn is already in flight for session `{sid}`"
+                                ),
+                                data: None,
+                            },
+                        );
+                        send_json_line(&out_tx, &resp).await?;
+                    }
+                    continue;
+                }
+
+                let backend = Arc::clone(&self.backend);
+                let prompt_out_tx = out_tx.clone();
+                let handle = tokio::spawn(async move {
+                    let outcome = run_prompt_task(backend, params, prompt_out_tx.clone()).await;
+                    if let Some(req_id) = id {
+                        let resp = match outcome {
+                            Ok(val) => JsonRpcResponse::ok(req_id, val),
+                            Err(err) => JsonRpcResponse::err(req_id, err),
+                        };
+                        let _ = send_json_line(&prompt_out_tx, &resp).await;
+                    }
+                });
+                active_prompts.insert(sid, handle);
+                continue;
+            }
+
+            let response = self.dispatch(req).await;
             if let Some(resp) = response {
-                write_json_line(&writer, &resp).await?;
+                send_json_line(&out_tx, &resp).await?;
             }
         }
+
+        if let Some(err) = read_err {
+            for (_, handle) in active_prompts {
+                handle.abort();
+            }
+            drop(out_tx);
+            let _ = writer_task.await;
+            return Err(err);
+        }
+
+        // Wait for all in-flight prompt turns to finish and enqueue their final responses
+        // before closing the serialized outbound writer channel.
+        for (_, handle) in active_prompts {
+            let _ = handle.await;
+        }
+        drop(out_tx);
+        writer_task
+            .await
+            .map_err(|e| AcpError::Io(format!("ACP writer task panicked: {e}")))??;
 
         Ok(())
     }
 
-    async fn dispatch<W: AsyncWrite + Unpin + Send + 'static>(
-        &mut self,
-        req: JsonRpcRequest,
-        writer: Arc<Mutex<W>>,
-    ) -> Option<JsonRpcResponse> {
+    async fn dispatch(&mut self, req: JsonRpcRequest) -> Option<JsonRpcResponse> {
         let id = req.id.clone();
         let method = req.method.as_str();
 
@@ -172,10 +280,6 @@ impl<B: AcpSessionBackend> AcpServer<B> {
                     .await
                     .and_then(to_json_value)
                     .map_err(|e| e.to_json_rpc_error()),
-                Err(e) => Err(e),
-            },
-            "session/prompt" => match parse_params::<PromptParams>(req.params) {
-                Ok(p) => self.handle_prompt(p, writer).await,
                 Err(e) => Err(e),
             },
             "_session/steering" => match parse_params::<SteeringParams>(req.params) {
@@ -224,36 +328,36 @@ impl<B: AcpSessionBackend> AcpServer<B> {
         };
         to_json_value(result).map_err(|e| e.to_json_rpc_error())
     }
+}
 
-    async fn handle_prompt<W: AsyncWrite + Unpin + Send + 'static>(
-        &self,
-        params: PromptParams,
-        writer: Arc<Mutex<W>>,
-    ) -> Result<Value, JsonRpcError> {
-        let session_id = params.session_id.clone();
-        let (tx, mut rx) = mpsc::channel::<EngineEvent>(64);
+async fn run_prompt_task<B: AcpSessionBackend>(
+    backend: Arc<B>,
+    params: PromptParams,
+    out_tx: mpsc::Sender<String>,
+) -> Result<Value, JsonRpcError> {
+    let session_id = params.session_id.clone();
+    let (tx, mut rx) = mpsc::channel::<EngineEvent>(64);
 
-        let writer_clone = Arc::clone(&writer);
-        let sid_clone = session_id.clone();
-        let forwarder = tokio::spawn(async move {
-            while let Some(event) = rx.recv().await {
-                let update = map_engine_event_to_acp(&sid_clone, &event);
-                let notif_params = serde_json::to_value(&update).unwrap_or(Value::Null);
-                let notif = JsonRpcNotification::new("session/update", notif_params);
-                if write_json_line(&writer_clone, &notif).await.is_err() {
-                    break;
-                }
+    let forward_tx = out_tx.clone();
+    let sid_clone = session_id.clone();
+    let forwarder = tokio::spawn(async move {
+        while let Some(event) = rx.recv().await {
+            let update = map_engine_event_to_acp(&sid_clone, &event);
+            let notif_params = serde_json::to_value(&update).unwrap_or(Value::Null);
+            let notif = JsonRpcNotification::new("session/update", notif_params);
+            if send_json_line(&forward_tx, &notif).await.is_err() {
+                break;
             }
-        });
+        }
+    });
 
-        let result = self.backend.prompt(params, tx).await;
-        // Ensure all streamed `session/update` notifications flush before sending PromptResult!
-        let _ = forwarder.await;
+    let result = backend.prompt(params, tx).await;
+    // Ensure all streamed `session/update` notifications enqueue before sending PromptResult!
+    let _ = forwarder.await;
 
-        result
-            .and_then(to_json_value)
-            .map_err(|e| e.to_json_rpc_error())
-    }
+    result
+        .and_then(to_json_value)
+        .map_err(|e| e.to_json_rpc_error())
 }
 
 fn parse_params<T: DeserializeOwned>(params: Value) -> Result<T, JsonRpcError> {
@@ -312,23 +416,16 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     Ok(n)
 }
 
-async fn write_json_line<W: AsyncWrite + Unpin, T: Serialize>(
-    writer: &Arc<Mutex<W>>,
+async fn send_json_line<T: Serialize>(
+    tx: &mpsc::Sender<String>,
     msg: &T,
 ) -> Result<(), AcpError> {
     let mut payload =
         serde_json::to_string(msg).map_err(|e| AcpError::Io(format!("serialize failed: {e}")))?;
     payload.push('\n');
-    let mut guard = writer.lock().await;
-    guard
-        .write_all(payload.as_bytes())
+    tx.send(payload)
         .await
-        .map_err(|e| AcpError::Io(e.to_string()))?;
-    guard
-        .flush()
-        .await
-        .map_err(|e| AcpError::Io(e.to_string()))?;
-    Ok(())
+        .map_err(|_| AcpError::Io("ACP outbound writer channel closed".to_owned()))
 }
 
 // ============================================================================

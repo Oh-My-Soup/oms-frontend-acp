@@ -6,9 +6,12 @@ use oms_contracts::{
     SecretHandleId, SessionId, SpeculationClass,
 };
 use oms_frontend_acp::{
-    AcpBridgeError, AcpClientBridge, AcpClientCapabilities, AcpClientTransport, AcpFsCapabilities,
-    AcpPermissionGate, AcpPermissionPolicy, AcpPermissionRequest, AcpPermissionResponder,
-    AcpServer, AcpTerminalOutput, InMemoryAcpBackend,
+    AcpBridgeError, AcpClientBridge, AcpClientCapabilities, AcpClientTransport, AcpError,
+    AcpFsCapabilities, AcpPermissionGate, AcpPermissionPolicy, AcpPermissionRequest,
+    AcpPermissionResponder, AcpServer, AcpSessionBackend, AcpTerminalOutput, CancelParams,
+    CancelResult, ForkSessionParams, ForkSessionResult, InMemoryAcpBackend, LoadSessionParams,
+    LoadSessionResult, NewSessionParams, NewSessionResult, PromptParams, PromptResult,
+    SteeringParams, SteeringResult,
 };
 use oms_kernel::{CapFlags, CapabilitySet, ResourceScope};
 use oms_sdk::TrustedApprovalChannel;
@@ -348,9 +351,10 @@ async fn permission_gate_fails_closed_on_missing_malformed_timeout_error_and_hig
 
     // 6. High-risk Critical severity & destructive networked ProcessSpawn / SecretUse -> Hard Denied!
     let allow_responder = Arc::new(MockResponder {
-        mode: MockResponderMode::Return(Some(
-            json!({ "outcome": { "outcome": "selected", "optionId": "allow_once" } }),
-        )),
+        mode: MockResponderMode::Return(Some(json!({
+            "approvalId": "acp-appr-1",
+            "outcome": { "outcome": "selected", "optionId": "allow_once" }
+        }))),
     });
     let gate_allow = AcpPermissionGate::new(allow_responder, AcpPermissionPolicy::default());
 
@@ -601,4 +605,332 @@ async fn attenuated_client_bridge_enforces_kernel_non_amplification() {
         .await
         .expect_err("process_spawn denied");
     assert_eq!(term_err, AcpBridgeError::CapabilityDenied("process_spawn"));
+}
+
+// ============================================================================
+// Security Remediation Regression Tests (H15, H16)
+// ============================================================================
+
+struct BlockingCancelBackend {
+    prompt_started: Arc<tokio::sync::Notify>,
+    cancel_signal: Arc<tokio::sync::Notify>,
+    steered: Arc<tokio::sync::Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl AcpSessionBackend for BlockingCancelBackend {
+    async fn new_session(&self, _params: NewSessionParams) -> Result<NewSessionResult, AcpError> {
+        Ok(NewSessionResult {
+            session_id: "session:live".to_owned(),
+            branch_id: 1,
+            lease_epoch: 1,
+        })
+    }
+
+    async fn load_session(&self, params: LoadSessionParams) -> Result<LoadSessionResult, AcpError> {
+        Ok(LoadSessionResult {
+            session_id: params.session_id,
+            branch_id: 1,
+            lease_epoch: 2,
+            loaded: true,
+        })
+    }
+
+    async fn fork_session(&self, params: ForkSessionParams) -> Result<ForkSessionResult, AcpError> {
+        Ok(ForkSessionResult {
+            session_id: "session:fork".to_owned(),
+            parent_session_id: params.session_id,
+            branch_id: 2,
+            lease_epoch: 1,
+        })
+    }
+
+    async fn prompt(
+        &self,
+        _params: PromptParams,
+        event_tx: tokio::sync::mpsc::Sender<oms_contracts::EngineEvent>,
+    ) -> Result<PromptResult, AcpError> {
+        let _ = event_tx
+            .send(oms_contracts::EngineEvent::TurnStarted {
+                session_id: SessionId::new(1),
+                run_id: oms_contracts::RunId::new(1),
+                turn_id: oms_contracts::TurnId::new(1),
+            })
+            .await;
+        self.prompt_started.notify_one();
+        // Block until `session/cancel` arrives concurrently!
+        self.cancel_signal.notified().await;
+        Ok(PromptResult {
+            stop_reason: "cancelled".to_owned(),
+            run_id: 1,
+            turn_id: 1,
+        })
+    }
+
+    async fn steer(&self, params: SteeringParams) -> Result<SteeringResult, AcpError> {
+        self.steered.lock().await.push(params.text);
+        Ok(SteeringResult {
+            accepted: true,
+            session_id: params.session_id,
+            run_id: params.run_id.unwrap_or(1),
+        })
+    }
+
+    async fn cancel(&self, params: CancelParams) -> Result<CancelResult, AcpError> {
+        self.cancel_signal.notify_waiters();
+        Ok(CancelResult {
+            cancelled: true,
+            session_id: params.session_id,
+        })
+    }
+}
+
+#[tokio::test]
+async fn h15_concurrent_steering_and_cancel_unblock_in_flight_prompt() {
+    let prompt_started = Arc::new(tokio::sync::Notify::new());
+    let cancel_signal = Arc::new(tokio::sync::Notify::new());
+    let steered = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let backend = Arc::new(BlockingCancelBackend {
+        prompt_started: Arc::clone(&prompt_started),
+        cancel_signal: Arc::clone(&cancel_signal),
+        steered: Arc::clone(&steered),
+    });
+
+    let mut server = AcpServer::new(Arc::clone(&backend));
+    let (mut client_w, server_r) = tokio::io::duplex(64 * 1024);
+    let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+    let mut client_r = BufReader::new(client_r);
+
+    let server_task = tokio::spawn(async move {
+        server
+            .serve(BufReader::new(server_r), server_w)
+            .await
+            .expect("ACP server clean exit");
+    });
+
+    async fn send<W: AsyncWriteExt + Unpin>(w: &mut W, msg: Value) {
+        let mut line = serde_json::to_string(&msg).unwrap();
+        line.push('\n');
+        w.write_all(line.as_bytes()).await.unwrap();
+        w.flush().await.unwrap();
+    }
+
+    async fn recv<R: AsyncBufReadExt + Unpin>(r: &mut R) -> Value {
+        let mut line = String::new();
+        let n = r.read_line(&mut line).await.unwrap();
+        assert!(n > 0);
+        serde_json::from_str(line.trim()).unwrap()
+    }
+
+    // Initialize
+    send(
+        &mut client_w,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+    )
+    .await;
+    assert_eq!(recv(&mut client_r).await["id"], json!(1));
+
+    // Fire blocking prompt (id=2) — does NOT finish until `session/cancel` is dispatched!
+    send(
+        &mut client_w,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/prompt",
+            "params": { "sessionId": "session:live", "text": "long running turn" }
+        }),
+    )
+    .await;
+
+    // Wait until prompt is actively running on its background task
+    tokio::time::timeout(Duration::from_secs(2), prompt_started.notified())
+        .await
+        .expect("prompt task must start");
+
+    // Dispatch live `_session/steering` (id=3) WHILE prompt (id=2) is still blocked!
+    send(
+        &mut client_w,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "_session/steering",
+            "params": { "sessionId": "session:live", "text": "change course" }
+        }),
+    )
+    .await;
+
+    // Dispatch live `session/cancel` (id=4) WHILE prompt (id=2) is blocked!
+    send(
+        &mut client_w,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "session/cancel",
+            "params": { "sessionId": "session:live", "reason": "abort now" }
+        }),
+    )
+    .await;
+
+    // Collect responses for ids 2, 3, and 4 within 2s (proving zero head-of-line deadlock!).
+    let mut responses = std::collections::BTreeMap::new();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while responses.len() < 3 {
+            let msg = recv(&mut client_r).await;
+            if let Some(id) = msg.get("id").and_then(Value::as_i64) {
+                responses.insert(id, msg);
+            }
+        }
+    })
+    .await
+    .expect("concurrent steering + cancel must unblock in-flight prompt without deadlock");
+
+    assert_eq!(responses[&3]["result"]["accepted"], json!(true));
+    assert_eq!(responses[&4]["result"]["cancelled"], json!(true));
+    assert_eq!(responses[&2]["result"]["stopReason"], json!("cancelled"));
+    assert_eq!(*steered.lock().await, vec!["change course".to_owned()]);
+
+    drop(client_w);
+    server_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn h16_empty_resource_scope_fails_closed_and_mismatched_approval_id_is_rejected() {
+    // 1. `ResourceScope::Empty` as target_scope on a valid Single(42) bridge MUST fail closed!
+    let transport: Arc<dyn AcpClientTransport> = Arc::new(DummyIdeTransport);
+    let ide_caps = AcpClientCapabilities {
+        fs: AcpFsCapabilities {
+            read_text_file: true,
+            write_text_file: true,
+        },
+        terminal: true,
+    };
+    let session_authority = CapabilitySet {
+        flags: CapFlags {
+            fs_read: true,
+            fs_write: true,
+            process_spawn: true,
+            delegate: true,
+            ..CapFlags::empty()
+        },
+        resource_scope: ResourceScope::Single(42),
+        secret_scope: ResourceScope::Empty,
+    };
+    let bridge_single = AcpClientBridge::attenuate(
+        "session:1",
+        &session_authority,
+        &CapabilitySet {
+            flags: CapFlags {
+                fs_read: true,
+                fs_write: true,
+                process_spawn: true,
+                ..CapFlags::empty()
+            },
+            resource_scope: ResourceScope::Single(42),
+            secret_scope: ResourceScope::Empty,
+        },
+        &ide_caps,
+        Arc::clone(&transport),
+    )
+    .unwrap();
+
+    assert_eq!(
+        bridge_single
+            .read_text_file("src/lib.rs", ResourceScope::Empty)
+            .await
+            .unwrap_err(),
+        AcpBridgeError::CapabilityDenied("fs_read")
+    );
+    assert_eq!(
+        bridge_single
+            .write_text_file("src/lib.rs", "x", ResourceScope::Empty)
+            .await
+            .unwrap_err(),
+        AcpBridgeError::CapabilityDenied("fs_write")
+    );
+    assert_eq!(
+        bridge_single
+            .create_terminal("echo", &[], ResourceScope::Empty)
+            .await
+            .unwrap_err(),
+        AcpBridgeError::CapabilityDenied("process_spawn")
+    );
+
+    // 2. A bridge whose effective_caps.resource_scope is `ResourceScope::Empty` MUST deny ALL ops!
+    let bridge_empty = AcpClientBridge::attenuate(
+        "session:1",
+        &session_authority,
+        &CapabilitySet {
+            flags: CapFlags {
+                fs_read: true,
+                ..CapFlags::empty()
+            },
+            resource_scope: ResourceScope::Empty,
+            secret_scope: ResourceScope::Empty,
+        },
+        &ide_caps,
+        Arc::clone(&transport),
+    )
+    .unwrap();
+    assert_eq!(
+        bridge_empty
+            .read_text_file("src/lib.rs", ResourceScope::Empty)
+            .await
+            .unwrap_err(),
+        AcpBridgeError::CapabilityDenied("fs_read")
+    );
+    assert_eq!(
+        bridge_empty
+            .read_text_file("src/lib.rs", ResourceScope::Single(42))
+            .await
+            .unwrap_err(),
+        AcpBridgeError::CapabilityDenied("fs_read")
+    );
+
+    // 3. `parse_ide_response` MUST reject missing or mismatched `approvalId` fail-closed!
+    let req = make_approval_req(ApprovalSeverity::Medium, vec![]);
+
+    let gate_missing_id = AcpPermissionGate::new(
+        Arc::new(MockResponder {
+            mode: MockResponderMode::Return(Some(
+                json!({ "outcome": { "outcome": "selected", "optionId": "allow_once" } }),
+            )),
+        }),
+        AcpPermissionPolicy::default(),
+    );
+    assert!(matches!(
+        gate_missing_id.request_approval(req.clone()).await.unwrap(),
+        ApprovalDecision::Denied { .. }
+    ));
+
+    let gate_wrong_id = AcpPermissionGate::new(
+        Arc::new(MockResponder {
+            mode: MockResponderMode::Return(Some(json!({
+                "approvalId": "acp-appr-WRONG",
+                "outcome": { "outcome": "selected", "optionId": "allow_once" }
+            }))),
+        }),
+        AcpPermissionPolicy::default(),
+    );
+    assert!(matches!(
+        gate_wrong_id.request_approval(req.clone()).await.unwrap(),
+        ApprovalDecision::Denied { .. }
+    ));
+
+    let gate_conflicting_ids = AcpPermissionGate::new(
+        Arc::new(MockResponder {
+            mode: MockResponderMode::Return(Some(json!({
+                "approvalId": "acp-appr-1",
+                "approval_id": "acp-appr-OTHER",
+                "outcome": { "outcome": "selected", "optionId": "allow_once" }
+            }))),
+        }),
+        AcpPermissionPolicy::default(),
+    );
+    assert!(matches!(
+        gate_conflicting_ids
+            .request_approval(req.clone())
+            .await
+            .unwrap(),
+        ApprovalDecision::Denied { .. }
+    ));
 }
