@@ -419,6 +419,9 @@ pub enum SessionUpdate {
     AgentMessageChunk {
         content: AcpTextChunk,
     },
+    AgentThoughtChunk {
+        content: AcpTextChunk,
+    },
     ToolCall {
         #[serde(rename = "toolCallId")]
         tool_call_id: String,
@@ -444,6 +447,12 @@ pub enum SessionUpdate {
         run_id: u64,
         turn_id: u64,
         stop_reason: String,
+    },
+    TurnFailed {
+        run_id: u64,
+        turn_id: u64,
+        code: String,
+        message: String,
     },
     HostUiRequest {
         request: HostUiRequest,
@@ -514,6 +523,12 @@ pub fn map_engine_event_to_acp(
             turn_id: turn_id.as_u64(),
         },
         EngineEvent::AssistantTextDelta { delta, .. } => SessionUpdate::AgentMessageChunk {
+            content: AcpTextChunk {
+                kind: "text".to_owned(),
+                text: delta.clone(),
+            },
+        },
+        EngineEvent::AssistantReasoningDelta { delta, .. } => SessionUpdate::AgentThoughtChunk {
             content: AcpTextChunk {
                 kind: "text".to_owned(),
                 text: delta.clone(),
@@ -626,6 +641,18 @@ pub fn map_engine_event_to_acp(
             run_id: run_id.as_u64(),
             turn_id: turn_id.as_u64(),
             stop_reason: finish_reason_to_stop_reason(*finish_reason).to_owned(),
+        },
+        EngineEvent::TurnFailed {
+            run_id,
+            turn_id,
+            code,
+            message,
+            ..
+        } => SessionUpdate::TurnFailed {
+            run_id: run_id.as_u64(),
+            turn_id: turn_id.as_u64(),
+            code: code.clone(),
+            message: message.clone(),
         },
         EngineEvent::HostUiRequested(req) => SessionUpdate::HostUiRequest {
             request: req.clone(),

@@ -29,4 +29,4 @@ pub use protocol::{
     PromptParams, PromptResult, SessionUpdate, SessionUpdateNotification, SteeringParams,
     SteeringResult, ACP_PROTOCOL_VERSION, JSONRPC_VERSION, MAX_ACP_LINE_BYTES,
 };
-pub use server::{AcpServer, AcpSessionBackend, InMemoryAcpBackend};
+pub use server::{canonical_session_key, AcpServer, AcpSessionBackend, InMemoryAcpBackend};

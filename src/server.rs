@@ -22,6 +22,25 @@ use std::sync::Arc;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::{mpsc, Mutex};
 
+/// Canonicalize numeric session ID aliases (`sess-<n>`, `session:<n>`, `session-<n>`,
+/// or bare positive `<n>`) into a single key `sess-<n>` for per-session concurrency
+/// tracking (`H23`), so alias forms like `sess-1` and `1` can never bypass prompt
+/// serialization.
+pub fn canonical_session_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let num_str = trimmed
+        .strip_prefix("sess-")
+        .or_else(|| trimmed.strip_prefix("session:"))
+        .or_else(|| trimmed.strip_prefix("session-"))
+        .unwrap_or(trimmed);
+    if let Ok(num) = num_str.parse::<u64>() {
+        if num > 0 {
+            return format!("sess-{num}");
+        }
+    }
+    trimmed.to_owned()
+}
+
 /// Backend port invoked by [`AcpServer`] to execute ACP session operations against an OMS runtime.
 #[async_trait]
 pub trait AcpSessionBackend: Send + Sync {
@@ -98,6 +117,7 @@ impl<B: AcpSessionBackend> AcpServer<B> {
         });
 
         let mut active_prompts: BTreeMap<String, tokio::task::JoinHandle<()>> = BTreeMap::new();
+        let mut background_tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
         let mut line = String::new();
         let mut read_err: Option<AcpError> = None;
 
@@ -150,8 +170,9 @@ impl<B: AcpSessionBackend> AcpServer<B> {
                 continue;
             }
 
-            // Reap finished per-session prompt tasks.
+            // Reap finished per-session prompt tasks and async session management tasks.
             active_prompts.retain(|_, handle| !handle.is_finished());
+            background_tasks.retain(|handle| !handle.is_finished());
 
             if req.method == "session/prompt" {
                 let id = req.id.clone();
@@ -177,9 +198,9 @@ impl<B: AcpSessionBackend> AcpServer<B> {
                     }
                 };
 
-                let sid = params.session_id.clone();
+                let canonical_sid = canonical_session_key(&params.session_id);
                 if active_prompts
-                    .get(&sid)
+                    .get(&canonical_sid)
                     .is_some_and(|handle| !handle.is_finished())
                 {
                     if let Some(req_id) = id {
@@ -188,7 +209,8 @@ impl<B: AcpSessionBackend> AcpServer<B> {
                             JsonRpcError {
                                 code: ERR_INVALID_REQUEST,
                                 message: format!(
-                                    "a prompt turn is already in flight for session `{sid}`"
+                                    "a prompt turn is already in flight for session `{}`",
+                                    params.session_id
                                 ),
                                 data: None,
                             },
@@ -210,7 +232,104 @@ impl<B: AcpSessionBackend> AcpServer<B> {
                         let _ = send_json_line(&prompt_out_tx, &resp).await;
                     }
                 });
-                active_prompts.insert(sid, handle);
+                active_prompts.insert(canonical_sid, handle);
+                continue;
+            }
+
+            // Spawn session lifecycle calls (`session/load`, `session/new`, `session/fork`)
+            // off the JSON-RPC reader loop so a slow or contended `session/load` can never
+            // head-of-line block `session/cancel` or `_session/steering` (`H24`).
+            if matches!(
+                req.method.as_str(),
+                "session/load" | "session/new" | "session/fork"
+            ) {
+                let id = req.id.clone();
+                if !self.initialized {
+                    if let Some(req_id) = id {
+                        let resp = JsonRpcResponse::err(
+                            req_id,
+                            AcpError::NotInitialized.to_json_rpc_error(),
+                        );
+                        send_json_line(&out_tx, &resp).await?;
+                    }
+                    continue;
+                }
+
+                let backend = Arc::clone(&self.backend);
+                let resp_tx = out_tx.clone();
+                let handle = match req.method.as_str() {
+                    "session/load" => match parse_params::<LoadSessionParams>(req.params) {
+                        Ok(params) => tokio::spawn(async move {
+                            let outcome = backend
+                                .load_session(params)
+                                .await
+                                .and_then(to_json_value)
+                                .map_err(|e| e.to_json_rpc_error());
+                            if let Some(req_id) = id {
+                                let resp = match outcome {
+                                    Ok(val) => JsonRpcResponse::ok(req_id, val),
+                                    Err(err) => JsonRpcResponse::err(req_id, err),
+                                };
+                                let _ = send_json_line(&resp_tx, &resp).await;
+                            }
+                        }),
+                        Err(err) => {
+                            if let Some(req_id) = id {
+                                let resp = JsonRpcResponse::err(req_id, err);
+                                send_json_line(&out_tx, &resp).await?;
+                            }
+                            continue;
+                        }
+                    },
+                    "session/new" => match parse_params::<NewSessionParams>(req.params) {
+                        Ok(params) => tokio::spawn(async move {
+                            let outcome = backend
+                                .new_session(params)
+                                .await
+                                .and_then(to_json_value)
+                                .map_err(|e| e.to_json_rpc_error());
+                            if let Some(req_id) = id {
+                                let resp = match outcome {
+                                    Ok(val) => JsonRpcResponse::ok(req_id, val),
+                                    Err(err) => JsonRpcResponse::err(req_id, err),
+                                };
+                                let _ = send_json_line(&resp_tx, &resp).await;
+                            }
+                        }),
+                        Err(err) => {
+                            if let Some(req_id) = id {
+                                let resp = JsonRpcResponse::err(req_id, err);
+                                send_json_line(&out_tx, &resp).await?;
+                            }
+                            continue;
+                        }
+                    },
+                    "session/fork" => match parse_params::<ForkSessionParams>(req.params) {
+                        Ok(params) => tokio::spawn(async move {
+                            let outcome = backend
+                                .fork_session(params)
+                                .await
+                                .and_then(to_json_value)
+                                .map_err(|e| e.to_json_rpc_error());
+                            if let Some(req_id) = id {
+                                let resp = match outcome {
+                                    Ok(val) => JsonRpcResponse::ok(req_id, val),
+                                    Err(err) => JsonRpcResponse::err(req_id, err),
+                                };
+                                let _ = send_json_line(&resp_tx, &resp).await;
+                            }
+                        }),
+                        Err(err) => {
+                            if let Some(req_id) = id {
+                                let resp = JsonRpcResponse::err(req_id, err);
+                                send_json_line(&out_tx, &resp).await?;
+                            }
+                            continue;
+                        }
+                    },
+                    _ => unreachable!(),
+                };
+                background_tasks.push(handle);
                 continue;
             }
 
@@ -224,14 +343,20 @@ impl<B: AcpSessionBackend> AcpServer<B> {
             for (_, handle) in active_prompts {
                 handle.abort();
             }
+            for handle in background_tasks {
+                handle.abort();
+            }
             drop(out_tx);
             let _ = writer_task.await;
             return Err(err);
         }
 
-        // Wait for all in-flight prompt turns to finish and enqueue their final responses
-        // before closing the serialized outbound writer channel.
+        // Wait for all in-flight prompt turns and background session calls to finish and
+        // enqueue their final responses before closing the serialized outbound writer channel.
         for (_, handle) in active_prompts {
+            let _ = handle.await;
+        }
+        for handle in background_tasks {
             let _ = handle.await;
         }
         drop(out_tx);
@@ -255,33 +380,6 @@ impl<B: AcpSessionBackend> AcpServer<B> {
 
         let outcome: Result<Value, JsonRpcError> = match method {
             "initialize" => self.handle_initialize(req.params),
-            "session/new" => match parse_params::<NewSessionParams>(req.params) {
-                Ok(p) => self
-                    .backend
-                    .new_session(p)
-                    .await
-                    .and_then(to_json_value)
-                    .map_err(|e| e.to_json_rpc_error()),
-                Err(e) => Err(e),
-            },
-            "session/load" => match parse_params::<LoadSessionParams>(req.params) {
-                Ok(p) => self
-                    .backend
-                    .load_session(p)
-                    .await
-                    .and_then(to_json_value)
-                    .map_err(|e| e.to_json_rpc_error()),
-                Err(e) => Err(e),
-            },
-            "session/fork" => match parse_params::<ForkSessionParams>(req.params) {
-                Ok(p) => self
-                    .backend
-                    .fork_session(p)
-                    .await
-                    .and_then(to_json_value)
-                    .map_err(|e| e.to_json_rpc_error()),
-                Err(e) => Err(e),
-            },
             "_session/steering" => match parse_params::<SteeringParams>(req.params) {
                 Ok(p) => self
                     .backend
