@@ -1685,3 +1685,30 @@ async fn a_message_that_is_no_request_never_answers_an_open_request() {
     drop(client_w);
     serving.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn an_oversized_or_binary_message_is_refused_and_the_connection_goes_on() {
+    let (mut client_w, mut client_r, serving) = connect(InMemoryAcpBackend::new()).await;
+    let mut oversized = vec![b' '; oms_frontend_acp::MAX_ACP_LINE_BYTES];
+    oversized.push(b'\n');
+    for (message, code) in [
+        (oversized, -32600),
+        (b"{\"id\":1,\"\xff\"}\n".to_vec(), -32700),
+    ] {
+        client_w.write_all(&message).await.unwrap();
+        let answer = read_rpc(&mut client_r).await;
+        assert_eq!(answer["id"], json!(null), "{answer}");
+        assert_eq!(answer["error"]["code"], json!(code), "{answer}");
+    }
+    send_rpc(
+        &mut client_w,
+        json!({ "jsonrpc": "2.0", "id": 5, "method": "session/new", "params": {} }),
+    )
+    .await;
+    let answer = read_rpc(&mut client_r).await;
+    assert_eq!(answer["id"], json!(5));
+    assert!(answer["result"]["sessionId"].is_string(), "{answer}");
+
+    drop(client_w);
+    serving.await.unwrap().unwrap();
+}

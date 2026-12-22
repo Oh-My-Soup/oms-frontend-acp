@@ -1,4 +1,4 @@
-//! Newline-delimited JSON-RPC framing with a size limit.
+//! Newline-delimited JSON-RPC framing: reads, parses and queues single messages.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -12,13 +12,22 @@ use crate::protocol::{
     JsonRpcResponse,
 };
 
-pub(super) async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+/// What [`read_message`] found on the wire.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Inbound {
+    Message(String),
+    /// A line that cannot be a message. The next line can be read.
+    Unreadable(AcpError),
+    EndOfInput,
+}
+
+/// Read the next line. Of a line above `max_bytes`, no more than that is kept in memory.
+pub(super) async fn read_message<R: AsyncBufRead + Unpin>(
     reader: &mut R,
-    out: &mut String,
     max_bytes: usize,
-) -> Result<usize, AcpError> {
-    let mut buf = Vec::new();
-    let mut total = 0usize;
+) -> Result<Inbound, AcpError> {
+    let mut line = Vec::new();
+    let mut size = 0usize;
     loop {
         let available = reader
             .fill_buf()
@@ -28,33 +37,37 @@ pub(super) async fn read_bounded_line<R: AsyncBufRead + Unpin>(
             break;
         }
         let newline_pos = available.iter().position(|&byte| byte == b'\n');
-        let take = match newline_pos {
-            Some(pos) => pos + 1,
-            None => available.len(),
-        };
-        total = total.saturating_add(take);
-        if total > max_bytes {
-            reader.consume(take);
-            return Err(AcpError::FrameTooLarge {
-                size: total,
-                max: max_bytes,
-            });
+        let take = newline_pos.map_or(available.len(), |pos| pos + 1);
+        size = size.saturating_add(take);
+        if size > max_bytes {
+            line = Vec::new();
+        } else {
+            #[expect(clippy::indexing_slicing, reason = "take is at most available.len()")]
+            line.extend_from_slice(&available[..take]);
         }
-        #[expect(clippy::indexing_slicing, reason = "take is at most available.len()")]
-        buf.extend_from_slice(&available[..take]);
         reader.consume(take);
         if newline_pos.is_some() {
             break;
         }
     }
-    if buf.is_empty() {
-        return Ok(0);
-    }
-    let text = String::from_utf8(buf)
-        .map_err(|error| AcpError::InvalidParams(format!("non-UTF-8 JSON-RPC input: {error}")))?;
-    let n = text.len();
-    out.push_str(&text);
-    Ok(n)
+    Ok(if size == 0 {
+        Inbound::EndOfInput
+    } else if size > max_bytes {
+        Inbound::Unreadable(AcpError::FrameTooLarge {
+            size,
+            max: max_bytes,
+        })
+    } else {
+        String::from_utf8(line).map_or_else(
+            |error| {
+                Inbound::Unreadable(AcpError::Rpc {
+                    code: ERR_PARSE,
+                    message: format!("non-UTF-8 JSON-RPC input: {error}"),
+                })
+            },
+            Inbound::Message,
+        )
+    })
 }
 
 /// Parse one message. The error is the answer to it, or `None` if it must not be answered.
@@ -112,4 +125,35 @@ pub(super) async fn send_json_line<T: Serialize>(
     tx.send(payload)
         .await
         .map_err(|_| AcpError::Io("ACP outbound writer channel closed".to_owned()))
+}
+
+#[cfg(test)]
+mod tests {
+    use tokio::io::BufReader;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn an_unreadable_line_does_not_end_the_input() {
+        let input = b"12345678\n123456789\n\xff\nlast".as_slice();
+        // Buffers of every size, so that lines end at, before and after the end of a buffer.
+        for capacity in 1..=input.len() {
+            let mut reader = BufReader::with_capacity(capacity, input);
+            let mut read = Vec::new();
+            loop {
+                match read_message(&mut reader, 9).await.unwrap() {
+                    Inbound::EndOfInput => break,
+                    found => read.push(found),
+                }
+            }
+            let [first, long, no_text, last] = read.as_slice() else {
+                panic!("{read:?}");
+            };
+            assert_eq!(*first, Inbound::Message("12345678\n".to_owned()));
+            let too_large = AcpError::FrameTooLarge { size: 10, max: 9 };
+            assert_eq!(*long, Inbound::Unreadable(too_large));
+            assert!(matches!(no_text, Inbound::Unreadable(_)), "{no_text:?}");
+            assert_eq!(*last, Inbound::Message("last".to_owned()));
+        }
+    }
 }

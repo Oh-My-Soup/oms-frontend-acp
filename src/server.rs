@@ -17,7 +17,7 @@ use tokio::{
 };
 
 pub use self::in_memory::InMemoryAcpBackend;
-use self::line_io::{parse_request, read_bounded_line, send_json_line};
+use self::line_io::{Inbound, parse_request, read_message, send_json_line};
 use crate::protocol::{
     ACP_PROTOCOL_VERSION, AcpAgentCapabilities, AcpClientCapabilities, AcpError, AgentInfo,
     CancelParams, CancelResult, ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_INVALID_REQUEST,
@@ -63,7 +63,7 @@ pub trait AcpSessionBackend: Send + Sync {
 /// JSON-RPC 2.0 server speaking ACP over arbitrary `AsyncBufRead + AsyncWrite` streams.
 ///
 /// Writes strictly newline-delimited JSON-RPC 2.0 frames to `writer` (never polluting stdout
-/// with diagnostic logs) and enforces [`MAX_ACP_LINE_BYTES`] per inbound frame.
+/// with diagnostic logs) and refuses inbound frames above [`MAX_ACP_LINE_BYTES`].
 pub struct AcpServer<B: AcpSessionBackend> {
     backend: Arc<B>,
     agent_info: AgentInfo,
@@ -122,22 +122,22 @@ impl<B: AcpSessionBackend> AcpServer<B> {
 
         let mut active_prompts: BTreeMap<String, JoinHandle<()>> = BTreeMap::new();
         let mut background_tasks: Vec<JoinHandle<()>> = Vec::new();
-        let mut line = String::new();
         let mut read_err: Option<AcpError> = None;
 
         loop {
-            line.clear();
-            let bytes_read =
-                match read_bounded_line(&mut reader, &mut line, MAX_ACP_LINE_BYTES).await {
-                    Ok(n) => n,
-                    Err(err) => {
-                        read_err = Some(err);
-                        break;
-                    }
-                };
-            if bytes_read == 0 {
-                break;
-            }
+            let line = match read_message(&mut reader, MAX_ACP_LINE_BYTES).await {
+                Ok(Inbound::Message(line)) => line,
+                Ok(Inbound::Unreadable(error)) => {
+                    let answer = JsonRpcResponse::err(JsonRpcId::Null, error.to_json_rpc_error());
+                    send_json_line(&out_tx, &answer).await?;
+                    continue;
+                }
+                Ok(Inbound::EndOfInput) => break,
+                Err(err) => {
+                    read_err = Some(err);
+                    break;
+                }
+            };
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
