@@ -27,6 +27,6 @@ pub use protocol::{
     JsonRpcError, JsonRpcId, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
     LoadSessionParams, LoadSessionResult, MAX_ACP_LINE_BYTES, NewSessionParams, NewSessionResult,
     PromptCapabilities, PromptParams, PromptResult, SessionUpdate, SessionUpdateNotification,
-    SteeringParams, SteeringResult, map_engine_event_to_acp,
+    SteeringParams, SteeringResult, finish_reason_to_stop_reason, map_engine_event_to_acp,
 };
 pub use server::{AcpServer, AcpSessionBackend, InMemoryAcpBackend, canonical_session_key};

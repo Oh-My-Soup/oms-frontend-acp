@@ -483,7 +483,8 @@ fn lifecycle_to_acp_status(state: EffectLifecycleState) -> &'static str {
     }
 }
 
-fn finish_reason_to_stop_reason(reason: ProviderFinishReason) -> &'static str {
+/// ACP stop reason for the way a provider ended a turn.
+pub fn finish_reason_to_stop_reason(reason: ProviderFinishReason) -> &'static str {
     match reason {
         ProviderFinishReason::Stop => "end_turn",
         ProviderFinishReason::ToolCalls => "tool_use",
