@@ -1,3 +1,5 @@
+//! The ACP server over in-memory streams, the permission gate and the client bridge.
+
 #![allow(clippy::let_underscore_must_use, reason = "test code")]
 
 use std::{sync::Arc, time::Duration};
