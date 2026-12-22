@@ -1,3 +1,5 @@
+#![allow(clippy::let_underscore_must_use, reason = "test code")]
+
 use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
@@ -20,6 +22,20 @@ use oms_kernel::{CapFlags, CapabilitySet, ResourceScope};
 use oms_sdk::TrustedApprovalChannel;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+async fn send_rpc<W: AsyncWriteExt + Unpin>(writer: &mut W, msg: Value) {
+    let mut line = serde_json::to_string(&msg).unwrap();
+    line.push('\n');
+    writer.write_all(line.as_bytes()).await.unwrap();
+    writer.flush().await.unwrap();
+}
+
+async fn read_rpc<R: AsyncBufReadExt + Unpin>(reader: &mut R) -> Value {
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).await.unwrap();
+    assert!(n > 0, "unexpected EOF reading JSON-RPC frame");
+    serde_json::from_str(line.trim()).expect("strict JSON-RPC frame on wire")
+}
 
 #[test]
 fn module_manifest_parses_and_validates() {
@@ -50,20 +66,6 @@ async fn duplex_jsonrpc_full_session_lifecycle_prompt_updates_steering_fork_canc
 
     let mut client_w = client_to_server_w;
     let mut client_r = BufReader::new(server_to_client_r);
-
-    async fn send_rpc<W: AsyncWriteExt + Unpin>(w: &mut W, msg: Value) {
-        let mut line = serde_json::to_string(&msg).unwrap();
-        line.push('\n');
-        w.write_all(line.as_bytes()).await.unwrap();
-        w.flush().await.unwrap();
-    }
-
-    async fn read_rpc<R: AsyncBufReadExt + Unpin>(r: &mut R) -> Value {
-        let mut line = String::new();
-        let n = r.read_line(&mut line).await.unwrap();
-        assert!(n > 0, "unexpected EOF reading JSON-RPC frame");
-        serde_json::from_str(line.trim()).expect("strict JSON-RPC frame on wire")
-    }
 
     // 1. Pre-initialize call MUST fail cleanly
     send_rpc(
@@ -162,7 +164,7 @@ async fn duplex_jsonrpc_full_session_lifecycle_prompt_updates_steering_fork_canc
     // Verify all mapped EngineEvent updates arrived in order!
     let update_kinds: Vec<&str> = updates
         .iter()
-        .map(|u| u["sessionUpdate"].as_str().unwrap())
+        .map(|update| update["sessionUpdate"].as_str().unwrap())
         .collect();
     assert_eq!(
         update_kinds,
@@ -259,9 +261,9 @@ impl AcpPermissionResponder for MockResponder {
         _req: AcpPermissionRequest,
     ) -> Result<Option<Value>, AcpBridgeError> {
         match &self.mode {
-            MockResponderMode::Return(v) => Ok(v.clone()),
-            MockResponderMode::Delay(d) => {
-                tokio::time::sleep(*d).await;
+            MockResponderMode::Return(value) => Ok(value.clone()),
+            MockResponderMode::Delay(delay) => {
+                tokio::time::sleep(*delay).await;
                 Ok(Some(
                     json!({ "outcome": { "outcome": "selected", "optionId": "allow_once" } }),
                 ))
@@ -751,30 +753,16 @@ async fn h15_concurrent_steering_and_cancel_unblock_in_flight_prompt() {
             .expect("ACP server clean exit");
     });
 
-    async fn send<W: AsyncWriteExt + Unpin>(w: &mut W, msg: Value) {
-        let mut line = serde_json::to_string(&msg).unwrap();
-        line.push('\n');
-        w.write_all(line.as_bytes()).await.unwrap();
-        w.flush().await.unwrap();
-    }
-
-    async fn recv<R: AsyncBufReadExt + Unpin>(r: &mut R) -> Value {
-        let mut line = String::new();
-        let n = r.read_line(&mut line).await.unwrap();
-        assert!(n > 0);
-        serde_json::from_str(line.trim()).unwrap()
-    }
-
     // Initialize
-    send(
+    send_rpc(
         &mut client_w,
         json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
     )
     .await;
-    assert_eq!(recv(&mut client_r).await["id"], json!(1));
+    assert_eq!(read_rpc(&mut client_r).await["id"], json!(1));
 
     // Fire blocking prompt (id=2) — does NOT finish until `session/cancel` is dispatched!
-    send(
+    send_rpc(
         &mut client_w,
         json!({
             "jsonrpc": "2.0",
@@ -791,7 +779,7 @@ async fn h15_concurrent_steering_and_cancel_unblock_in_flight_prompt() {
         .expect("prompt task must start");
 
     // Dispatch live `_session/steering` (id=3) WHILE prompt (id=2) is still blocked!
-    send(
+    send_rpc(
         &mut client_w,
         json!({
             "jsonrpc": "2.0",
@@ -803,7 +791,7 @@ async fn h15_concurrent_steering_and_cancel_unblock_in_flight_prompt() {
     .await;
 
     // Dispatch live `session/cancel` (id=4) WHILE prompt (id=2) is blocked!
-    send(
+    send_rpc(
         &mut client_w,
         json!({
             "jsonrpc": "2.0",
@@ -818,7 +806,7 @@ async fn h15_concurrent_steering_and_cancel_unblock_in_flight_prompt() {
     let mut responses = std::collections::BTreeMap::new();
     tokio::time::timeout(Duration::from_secs(2), async {
         while responses.len() < 3 {
-            let msg = recv(&mut client_r).await;
+            let msg = read_rpc(&mut client_r).await;
             if let Some(id) = msg.get("id").and_then(Value::as_i64) {
                 responses.insert(id, msg);
             }
@@ -982,6 +970,84 @@ async fn h16_empty_resource_scope_fails_closed_and_mismatched_approval_id_is_rej
 // Astra 6.3 Remediation Regression Tests (H7, M7, H23, H24)
 // ============================================================================
 
+struct FailingReasoningBackend;
+
+#[async_trait]
+impl AcpSessionBackend for FailingReasoningBackend {
+    async fn new_session(&self, _params: NewSessionParams) -> Result<NewSessionResult, AcpError> {
+        Ok(NewSessionResult {
+            session_id: "sess-1".to_owned(),
+            branch_id: 1,
+            lease_epoch: 1,
+        })
+    }
+
+    async fn load_session(&self, params: LoadSessionParams) -> Result<LoadSessionResult, AcpError> {
+        Ok(LoadSessionResult {
+            session_id: params.session_id,
+            branch_id: 1,
+            lease_epoch: 1,
+            loaded: true,
+        })
+    }
+
+    async fn fork_session(&self, params: ForkSessionParams) -> Result<ForkSessionResult, AcpError> {
+        Ok(ForkSessionResult {
+            session_id: "sess-2".to_owned(),
+            parent_session_id: params.session_id,
+            branch_id: 2,
+            lease_epoch: 1,
+        })
+    }
+
+    async fn prompt(
+        &self,
+        _params: PromptParams,
+        event_tx: tokio::sync::mpsc::Sender<oms_contracts::EngineEvent>,
+    ) -> Result<PromptResult, AcpError> {
+        let _ = event_tx
+            .send(oms_contracts::EngineEvent::TurnStarted {
+                session_id: SessionId::new(1),
+                run_id: oms_contracts::RunId::new(1),
+                turn_id: oms_contracts::TurnId::new(1),
+            })
+            .await;
+        let _ = event_tx
+            .send(oms_contracts::EngineEvent::AssistantReasoningDelta {
+                session_id: SessionId::new(1),
+                run_id: oms_contracts::RunId::new(1),
+                turn_id: oms_contracts::TurnId::new(1),
+                delta: "step 1: check config".to_owned(),
+            })
+            .await;
+        let _ = event_tx
+            .send(oms_contracts::EngineEvent::TurnFailed {
+                session_id: SessionId::new(1),
+                run_id: oms_contracts::RunId::new(1),
+                turn_id: oms_contracts::TurnId::new(1),
+                code: "PROVIDER_UNAVAILABLE".to_owned(),
+                message: "upstream reset".to_owned(),
+            })
+            .await;
+        Err(AcpError::Io("upstream reset".to_owned()))
+    }
+
+    async fn steer(&self, params: SteeringParams) -> Result<SteeringResult, AcpError> {
+        Ok(SteeringResult {
+            accepted: true,
+            session_id: params.session_id,
+            run_id: 1,
+        })
+    }
+
+    async fn cancel(&self, params: CancelParams) -> Result<CancelResult, AcpError> {
+        Ok(CancelResult {
+            cancelled: true,
+            session_id: params.session_id,
+        })
+    }
+}
+
 #[tokio::test]
 async fn h7_m7_map_engine_event_reasoning_delta_and_turn_failed() {
     let reasoning_ev = oms_contracts::EngineEvent::AssistantReasoningDelta {
@@ -1037,84 +1103,6 @@ async fn h7_m7_map_engine_event_reasoning_delta_and_turn_failed() {
     assert_eq!(failed_wire["update"]["message"], json!("provider timeout"));
 
     // Verify end-to-end streaming of AssistantReasoningDelta + TurnFailed over AcpServer.
-    struct FailingReasoningBackend;
-
-    #[async_trait]
-    impl AcpSessionBackend for FailingReasoningBackend {
-        async fn new_session(&self, _p: NewSessionParams) -> Result<NewSessionResult, AcpError> {
-            Ok(NewSessionResult {
-                session_id: "sess-1".to_owned(),
-                branch_id: 1,
-                lease_epoch: 1,
-            })
-        }
-
-        async fn load_session(&self, p: LoadSessionParams) -> Result<LoadSessionResult, AcpError> {
-            Ok(LoadSessionResult {
-                session_id: p.session_id,
-                branch_id: 1,
-                lease_epoch: 1,
-                loaded: true,
-            })
-        }
-
-        async fn fork_session(&self, p: ForkSessionParams) -> Result<ForkSessionResult, AcpError> {
-            Ok(ForkSessionResult {
-                session_id: "sess-2".to_owned(),
-                parent_session_id: p.session_id,
-                branch_id: 2,
-                lease_epoch: 1,
-            })
-        }
-
-        async fn prompt(
-            &self,
-            _p: PromptParams,
-            event_tx: tokio::sync::mpsc::Sender<oms_contracts::EngineEvent>,
-        ) -> Result<PromptResult, AcpError> {
-            let _ = event_tx
-                .send(oms_contracts::EngineEvent::TurnStarted {
-                    session_id: SessionId::new(1),
-                    run_id: oms_contracts::RunId::new(1),
-                    turn_id: oms_contracts::TurnId::new(1),
-                })
-                .await;
-            let _ = event_tx
-                .send(oms_contracts::EngineEvent::AssistantReasoningDelta {
-                    session_id: SessionId::new(1),
-                    run_id: oms_contracts::RunId::new(1),
-                    turn_id: oms_contracts::TurnId::new(1),
-                    delta: "step 1: check config".to_owned(),
-                })
-                .await;
-            let _ = event_tx
-                .send(oms_contracts::EngineEvent::TurnFailed {
-                    session_id: SessionId::new(1),
-                    run_id: oms_contracts::RunId::new(1),
-                    turn_id: oms_contracts::TurnId::new(1),
-                    code: "PROVIDER_UNAVAILABLE".to_owned(),
-                    message: "upstream reset".to_owned(),
-                })
-                .await;
-            Err(AcpError::Io("upstream reset".to_owned()))
-        }
-
-        async fn steer(&self, p: SteeringParams) -> Result<SteeringResult, AcpError> {
-            Ok(SteeringResult {
-                accepted: true,
-                session_id: p.session_id,
-                run_id: 1,
-            })
-        }
-
-        async fn cancel(&self, p: CancelParams) -> Result<CancelResult, AcpError> {
-            Ok(CancelResult {
-                cancelled: true,
-                session_id: p.session_id,
-            })
-        }
-    }
-
     let mut server = AcpServer::new(Arc::new(FailingReasoningBackend));
     let (mut client_w, server_r) = tokio::io::duplex(64 * 1024);
     let (server_w, client_r) = tokio::io::duplex(64 * 1024);
@@ -1127,27 +1115,14 @@ async fn h7_m7_map_engine_event_reasoning_delta_and_turn_failed() {
             .expect("clean exit");
     });
 
-    async fn send<W: AsyncWriteExt + Unpin>(w: &mut W, msg: Value) {
-        let mut line = serde_json::to_string(&msg).unwrap();
-        line.push('\n');
-        w.write_all(line.as_bytes()).await.unwrap();
-        w.flush().await.unwrap();
-    }
-    async fn recv<R: AsyncBufReadExt + Unpin>(r: &mut R) -> Value {
-        let mut line = String::new();
-        let n = r.read_line(&mut line).await.unwrap();
-        assert!(n > 0);
-        serde_json::from_str(line.trim()).unwrap()
-    }
-
-    send(
+    send_rpc(
         &mut client_w,
         json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
     )
     .await;
-    let _ = recv(&mut client_r).await;
+    let _ = read_rpc(&mut client_r).await;
 
-    send(
+    send_rpc(
         &mut client_w,
         json!({
             "jsonrpc": "2.0",
@@ -1160,7 +1135,7 @@ async fn h7_m7_map_engine_event_reasoning_delta_and_turn_failed() {
 
     let mut updates = Vec::new();
     let final_resp = loop {
-        let msg = recv(&mut client_r).await;
+        let msg = read_rpc(&mut client_r).await;
         if msg.get("id").is_some() {
             break msg;
         }
@@ -1168,7 +1143,7 @@ async fn h7_m7_map_engine_event_reasoning_delta_and_turn_failed() {
     };
     let kinds: Vec<&str> = updates
         .iter()
-        .map(|u| u["sessionUpdate"].as_str().unwrap())
+        .map(|update| update["sessionUpdate"].as_str().unwrap())
         .collect();
     assert_eq!(
         kinds,
@@ -1213,29 +1188,16 @@ async fn h23_canonical_session_id_aliases_cannot_bypass_prompt_serialization() {
             .expect("ACP server clean exit");
     });
 
-    async fn send<W: AsyncWriteExt + Unpin>(w: &mut W, msg: Value) {
-        let mut line = serde_json::to_string(&msg).unwrap();
-        line.push('\n');
-        w.write_all(line.as_bytes()).await.unwrap();
-        w.flush().await.unwrap();
-    }
-    async fn recv<R: AsyncBufReadExt + Unpin>(r: &mut R) -> Value {
-        let mut line = String::new();
-        let n = r.read_line(&mut line).await.unwrap();
-        assert!(n > 0);
-        serde_json::from_str(line.trim()).unwrap()
-    }
-
     // Initialize
-    send(
+    send_rpc(
         &mut client_w,
         json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
     )
     .await;
-    assert_eq!(recv(&mut client_r).await["id"], json!(1));
+    assert_eq!(read_rpc(&mut client_r).await["id"], json!(1));
 
     // Start blocking prompt under `"sess-1"`
-    send(
+    send_rpc(
         &mut client_w,
         json!({
             "jsonrpc": "2.0",
@@ -1256,7 +1218,7 @@ async fn h23_canonical_session_id_aliases_cannot_bypass_prompt_serialization() {
         (5, "session-1"),
         (6, " sess-1 "),
     ] {
-        send(
+        send_rpc(
             &mut client_w,
             json!({
                 "jsonrpc": "2.0",
@@ -1271,7 +1233,7 @@ async fn h23_canonical_session_id_aliases_cannot_bypass_prompt_serialization() {
     let mut responses = std::collections::BTreeMap::new();
     tokio::time::timeout(Duration::from_secs(2), async {
         while responses.len() < 4 {
-            let msg = recv(&mut client_r).await;
+            let msg = read_rpc(&mut client_r).await;
             if let Some(id) = msg.get("id").and_then(Value::as_i64) {
                 responses.insert(id, msg);
             }
@@ -1290,7 +1252,7 @@ async fn h23_canonical_session_id_aliases_cannot_bypass_prompt_serialization() {
     }
 
     // Cancel `"sess-1"` so id=2 completes cleanly.
-    send(
+    send_rpc(
         &mut client_w,
         json!({
             "jsonrpc": "2.0",
@@ -1304,7 +1266,7 @@ async fn h23_canonical_session_id_aliases_cannot_bypass_prompt_serialization() {
     let mut done = std::collections::BTreeMap::new();
     tokio::time::timeout(Duration::from_secs(2), async {
         while done.len() < 2 {
-            let msg = recv(&mut client_r).await;
+            let msg = read_rpc(&mut client_r).await;
             if let Some(id) = msg.get("id").and_then(Value::as_i64) {
                 done.insert(id, msg);
             }
@@ -1332,7 +1294,10 @@ async fn h24_blocking_session_load_does_not_head_of_line_block_session_cancel() 
 
     #[async_trait]
     impl AcpSessionBackend for ContendedLoadBackend {
-        async fn new_session(&self, _p: NewSessionParams) -> Result<NewSessionResult, AcpError> {
+        async fn new_session(
+            &self,
+            _params: NewSessionParams,
+        ) -> Result<NewSessionResult, AcpError> {
             Ok(NewSessionResult {
                 session_id: "sess-1".to_owned(),
                 branch_id: 1,
@@ -1340,21 +1305,27 @@ async fn h24_blocking_session_load_does_not_head_of_line_block_session_cancel() 
             })
         }
 
-        async fn load_session(&self, p: LoadSessionParams) -> Result<LoadSessionResult, AcpError> {
+        async fn load_session(
+            &self,
+            params: LoadSessionParams,
+        ) -> Result<LoadSessionResult, AcpError> {
             self.load_started.notify_one();
             let _guard = self.session_lock.lock().await;
             Ok(LoadSessionResult {
-                session_id: p.session_id,
+                session_id: params.session_id,
                 branch_id: 1,
                 lease_epoch: 2,
                 loaded: true,
             })
         }
 
-        async fn fork_session(&self, p: ForkSessionParams) -> Result<ForkSessionResult, AcpError> {
+        async fn fork_session(
+            &self,
+            params: ForkSessionParams,
+        ) -> Result<ForkSessionResult, AcpError> {
             Ok(ForkSessionResult {
                 session_id: "sess-2".to_owned(),
-                parent_session_id: p.session_id,
+                parent_session_id: params.session_id,
                 branch_id: 2,
                 lease_epoch: 1,
             })
@@ -1362,7 +1333,7 @@ async fn h24_blocking_session_load_does_not_head_of_line_block_session_cancel() 
 
         async fn prompt(
             &self,
-            _p: PromptParams,
+            _params: PromptParams,
             _event_tx: tokio::sync::mpsc::Sender<oms_contracts::EngineEvent>,
         ) -> Result<PromptResult, AcpError> {
             let _guard = self.session_lock.lock().await;
@@ -1375,19 +1346,19 @@ async fn h24_blocking_session_load_does_not_head_of_line_block_session_cancel() 
             })
         }
 
-        async fn steer(&self, p: SteeringParams) -> Result<SteeringResult, AcpError> {
+        async fn steer(&self, params: SteeringParams) -> Result<SteeringResult, AcpError> {
             Ok(SteeringResult {
                 accepted: true,
-                session_id: p.session_id,
+                session_id: params.session_id,
                 run_id: 1,
             })
         }
 
-        async fn cancel(&self, p: CancelParams) -> Result<CancelResult, AcpError> {
+        async fn cancel(&self, params: CancelParams) -> Result<CancelResult, AcpError> {
             self.cancel_signal.notify_waiters();
             Ok(CancelResult {
                 cancelled: true,
-                session_id: p.session_id,
+                session_id: params.session_id,
             })
         }
     }
@@ -1413,28 +1384,15 @@ async fn h24_blocking_session_load_does_not_head_of_line_block_session_cancel() 
             .expect("ACP server clean exit");
     });
 
-    async fn send<W: AsyncWriteExt + Unpin>(w: &mut W, msg: Value) {
-        let mut line = serde_json::to_string(&msg).unwrap();
-        line.push('\n');
-        w.write_all(line.as_bytes()).await.unwrap();
-        w.flush().await.unwrap();
-    }
-    async fn recv<R: AsyncBufReadExt + Unpin>(r: &mut R) -> Value {
-        let mut line = String::new();
-        let n = r.read_line(&mut line).await.unwrap();
-        assert!(n > 0);
-        serde_json::from_str(line.trim()).unwrap()
-    }
-
-    send(
+    send_rpc(
         &mut client_w,
         json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
     )
     .await;
-    assert_eq!(recv(&mut client_r).await["id"], json!(1));
+    assert_eq!(read_rpc(&mut client_r).await["id"], json!(1));
 
     // 1. Start blocking prompt holding `session_lock`
-    send(
+    send_rpc(
         &mut client_w,
         json!({
             "jsonrpc": "2.0",
@@ -1449,7 +1407,7 @@ async fn h24_blocking_session_load_does_not_head_of_line_block_session_cancel() 
         .expect("prompt must start");
 
     // 2. Fire `session/load` which blocks waiting on `session_lock`
-    send(
+    send_rpc(
         &mut client_w,
         json!({
             "jsonrpc": "2.0",
@@ -1464,7 +1422,7 @@ async fn h24_blocking_session_load_does_not_head_of_line_block_session_cancel() 
         .expect("session/load must begin executing concurrently");
 
     // 3. Fire `session/cancel` — MUST NOT be blocked behind `session/load`!
-    send(
+    send_rpc(
         &mut client_w,
         json!({
             "jsonrpc": "2.0",
@@ -1478,7 +1436,7 @@ async fn h24_blocking_session_load_does_not_head_of_line_block_session_cancel() 
     let mut responses = std::collections::BTreeMap::new();
     tokio::time::timeout(Duration::from_secs(2), async {
         while responses.len() < 3 {
-            let msg = recv(&mut client_r).await;
+            let msg = read_rpc(&mut client_r).await;
             if let Some(id) = msg.get("id").and_then(Value::as_i64) {
                 responses.insert(id, msg);
             }

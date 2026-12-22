@@ -109,11 +109,11 @@ impl<B: AcpSessionBackend> AcpServer<B> {
                 writer
                     .write_all(payload.as_bytes())
                     .await
-                    .map_err(|e| AcpError::Io(e.to_string()))?;
+                    .map_err(|error| AcpError::Io(error.to_string()))?;
                 writer
                     .flush()
                     .await
-                    .map_err(|e| AcpError::Io(e.to_string()))?;
+                    .map_err(|error| AcpError::Io(error.to_string()))?;
             }
             Ok::<(), AcpError>(())
         });
@@ -142,13 +142,13 @@ impl<B: AcpSessionBackend> AcpServer<B> {
             }
 
             let req: JsonRpcRequest = match serde_json::from_str(trimmed) {
-                Ok(r) => r,
-                Err(e) => {
+                Ok(request) => request,
+                Err(error) => {
                     let err_resp = JsonRpcResponse::err(
                         crate::protocol::JsonRpcId::Number(0),
                         JsonRpcError {
                             code: ERR_PARSE,
-                            message: format!("invalid JSON-RPC frame: {e}"),
+                            message: format!("invalid JSON-RPC frame: {error}"),
                             data: None,
                         },
                     );
@@ -190,7 +190,7 @@ impl<B: AcpSessionBackend> AcpServer<B> {
                 }
 
                 let params = match parse_params::<PromptParams>(req.params) {
-                    Ok(p) => p,
+                    Ok(parsed) => parsed,
                     Err(err) => {
                         if let Some(req_id) = id {
                             let resp = JsonRpcResponse::err(req_id, err);
@@ -231,6 +231,10 @@ impl<B: AcpSessionBackend> AcpServer<B> {
                             Ok(val) => JsonRpcResponse::ok(req_id, val),
                             Err(err) => JsonRpcResponse::err(req_id, err),
                         };
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "the send fails only when the writer task has stopped, so no response can be delivered"
+                        )]
                         let _ = send_json_line(&prompt_out_tx, &resp).await;
                     }
                 });
@@ -259,6 +263,10 @@ impl<B: AcpSessionBackend> AcpServer<B> {
 
                 let backend = Arc::clone(&self.backend);
                 let resp_tx = out_tx.clone();
+                #[expect(
+                    clippy::unreachable,
+                    reason = "the enclosing matches! admits only the three methods matched here"
+                )]
                 let handle = match req.method.as_str() {
                     "session/load" => match parse_params::<LoadSessionParams>(req.params) {
                         Ok(params) => tokio::spawn(async move {
@@ -266,12 +274,16 @@ impl<B: AcpSessionBackend> AcpServer<B> {
                                 .load_session(params)
                                 .await
                                 .and_then(to_json_value)
-                                .map_err(|e| e.to_json_rpc_error());
+                                .map_err(|error| error.to_json_rpc_error());
                             if let Some(req_id) = id {
                                 let resp = match outcome {
                                     Ok(val) => JsonRpcResponse::ok(req_id, val),
                                     Err(err) => JsonRpcResponse::err(req_id, err),
                                 };
+                                #[expect(
+                                    clippy::let_underscore_must_use,
+                                    reason = "the send fails only when the writer task has stopped, so no response can be delivered"
+                                )]
                                 let _ = send_json_line(&resp_tx, &resp).await;
                             }
                         }),
@@ -289,12 +301,16 @@ impl<B: AcpSessionBackend> AcpServer<B> {
                                 .new_session(params)
                                 .await
                                 .and_then(to_json_value)
-                                .map_err(|e| e.to_json_rpc_error());
+                                .map_err(|error| error.to_json_rpc_error());
                             if let Some(req_id) = id {
                                 let resp = match outcome {
                                     Ok(val) => JsonRpcResponse::ok(req_id, val),
                                     Err(err) => JsonRpcResponse::err(req_id, err),
                                 };
+                                #[expect(
+                                    clippy::let_underscore_must_use,
+                                    reason = "the send fails only when the writer task has stopped, so no response can be delivered"
+                                )]
                                 let _ = send_json_line(&resp_tx, &resp).await;
                             }
                         }),
@@ -312,12 +328,16 @@ impl<B: AcpSessionBackend> AcpServer<B> {
                                 .fork_session(params)
                                 .await
                                 .and_then(to_json_value)
-                                .map_err(|e| e.to_json_rpc_error());
+                                .map_err(|error| error.to_json_rpc_error());
                             if let Some(req_id) = id {
                                 let resp = match outcome {
                                     Ok(val) => JsonRpcResponse::ok(req_id, val),
                                     Err(err) => JsonRpcResponse::err(req_id, err),
                                 };
+                                #[expect(
+                                    clippy::let_underscore_must_use,
+                                    reason = "the send fails only when the writer task has stopped, so no response can be delivered"
+                                )]
                                 let _ = send_json_line(&resp_tx, &resp).await;
                             }
                         }),
@@ -349,6 +369,10 @@ impl<B: AcpSessionBackend> AcpServer<B> {
                 handle.abort();
             }
             drop(out_tx);
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "the read error returned below is the one to report"
+            )]
             let _ = writer_task.await;
             return Err(err);
         }
@@ -356,15 +380,23 @@ impl<B: AcpSessionBackend> AcpServer<B> {
         // Wait for all in-flight prompt turns and background session calls to finish and
         // enqueue their final responses before closing the serialized outbound writer channel.
         for (_, handle) in active_prompts {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "one failed task must not stop the remaining tasks from being joined"
+            )]
             let _ = handle.await;
         }
         for handle in background_tasks {
+            #[expect(
+                clippy::let_underscore_must_use,
+                reason = "one failed task must not stop the remaining tasks from being joined"
+            )]
             let _ = handle.await;
         }
         drop(out_tx);
         writer_task
             .await
-            .map_err(|e| AcpError::Io(format!("ACP writer task panicked: {e}")))??;
+            .map_err(|error| AcpError::Io(format!("ACP writer task panicked: {error}")))??;
 
         Ok(())
     }
@@ -383,22 +415,22 @@ impl<B: AcpSessionBackend> AcpServer<B> {
         let outcome: Result<Value, JsonRpcError> = match method {
             "initialize" => self.handle_initialize(req.params),
             "_session/steering" => match parse_params::<SteeringParams>(req.params) {
-                Ok(p) => self
+                Ok(request) => self
                     .backend
-                    .steer(p)
+                    .steer(request)
                     .await
                     .and_then(to_json_value)
-                    .map_err(|e| e.to_json_rpc_error()),
-                Err(e) => Err(e),
+                    .map_err(|error| error.to_json_rpc_error()),
+                Err(error) => Err(error),
             },
             "session/cancel" => match parse_params::<CancelParams>(req.params) {
-                Ok(p) => self
+                Ok(request) => self
                     .backend
-                    .cancel(p)
+                    .cancel(request)
                     .await
                     .and_then(to_json_value)
-                    .map_err(|e| e.to_json_rpc_error()),
-                Err(e) => Err(e),
+                    .map_err(|error| error.to_json_rpc_error()),
+                Err(error) => Err(error),
             },
             unknown => Err(JsonRpcError {
                 code: ERR_METHOD_NOT_FOUND,
@@ -426,7 +458,7 @@ impl<B: AcpSessionBackend> AcpServer<B> {
             agent_info: self.agent_info.clone(),
             agent_capabilities: self.agent_capabilities.clone(),
         };
-        to_json_value(result).map_err(|e| e.to_json_rpc_error())
+        to_json_value(result).map_err(|error| error.to_json_rpc_error())
     }
 }
 
@@ -453,23 +485,28 @@ async fn run_prompt_task<B: AcpSessionBackend>(
 
     let result = backend.prompt(params, tx).await;
     // Ensure all streamed `session/update` notifications enqueue before sending PromptResult!
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "the forwarder only relays updates; the prompt result is reported regardless"
+    )]
     let _ = forwarder.await;
 
     result
         .and_then(to_json_value)
-        .map_err(|e| e.to_json_rpc_error())
+        .map_err(|error| error.to_json_rpc_error())
 }
 
 fn parse_params<T: DeserializeOwned>(params: Value) -> Result<T, JsonRpcError> {
-    serde_json::from_value(params).map_err(|e| JsonRpcError {
+    serde_json::from_value(params).map_err(|error| JsonRpcError {
         code: ERR_INVALID_PARAMS,
-        message: format!("invalid params: {e}"),
+        message: format!("invalid params: {error}"),
         data: None,
     })
 }
 
-fn to_json_value<T: Serialize>(v: T) -> Result<Value, AcpError> {
-    serde_json::to_value(v).map_err(|e| AcpError::Io(format!("serialization error: {e}")))
+fn to_json_value<T: Serialize>(value: T) -> Result<Value, AcpError> {
+    serde_json::to_value(value)
+        .map_err(|error| AcpError::Io(format!("serialization error: {error}")))
 }
 
 async fn read_bounded_line<R: AsyncBufRead + Unpin>(
@@ -483,11 +520,11 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
         let available = reader
             .fill_buf()
             .await
-            .map_err(|e| AcpError::Io(e.to_string()))?;
+            .map_err(|error| AcpError::Io(error.to_string()))?;
         if available.is_empty() {
             break;
         }
-        let newline_pos = available.iter().position(|&b| b == b'\n');
+        let newline_pos = available.iter().position(|&byte| byte == b'\n');
         let take = match newline_pos {
             Some(pos) => pos + 1,
             None => available.len(),
@@ -500,6 +537,7 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
                 max: max_bytes,
             });
         }
+        #[expect(clippy::indexing_slicing, reason = "take is at most available.len()")]
         buf.extend_from_slice(&available[..take]);
         reader.consume(take);
         if newline_pos.is_some() {
@@ -509,16 +547,16 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     if buf.is_empty() {
         return Ok(0);
     }
-    let s = String::from_utf8(buf)
-        .map_err(|e| AcpError::InvalidParams(format!("non-UTF-8 JSON-RPC input: {e}")))?;
-    let n = s.len();
-    out.push_str(&s);
+    let text = String::from_utf8(buf)
+        .map_err(|error| AcpError::InvalidParams(format!("non-UTF-8 JSON-RPC input: {error}")))?;
+    let n = text.len();
+    out.push_str(&text);
     Ok(n)
 }
 
 async fn send_json_line<T: Serialize>(tx: &mpsc::Sender<String>, msg: &T) -> Result<(), AcpError> {
-    let mut payload =
-        serde_json::to_string(msg).map_err(|e| AcpError::Io(format!("serialize failed: {e}")))?;
+    let mut payload = serde_json::to_string(msg)
+        .map_err(|error| AcpError::Io(format!("serialize failed: {error}")))?;
     payload.push('\n');
     tx.send(payload)
         .await
@@ -576,8 +614,7 @@ impl InMemoryAcpBackend {
         guard
             .sessions
             .get(session_id)
-            .map(|s| s.steering_messages.clone())
-            .unwrap_or_default()
+            .map_or_default(|record| record.steering_messages.clone())
     }
 
     /// Inspect cancelled run IDs for a session.
@@ -586,8 +623,7 @@ impl InMemoryAcpBackend {
         guard
             .sessions
             .get(session_id)
-            .map(|s| s.cancelled_runs.clone())
-            .unwrap_or_default()
+            .map_or_default(|record| record.cancelled_runs.clone())
     }
 }
 
@@ -598,11 +634,11 @@ impl AcpSessionBackend for InMemoryAcpBackend {
         let sid = guard.next_session_id;
         guard.next_session_id = sid
             .checked_next()
-            .map_err(|e| AcpError::Io(e.to_string()))?;
+            .map_err(|error| AcpError::Io(error.to_string()))?;
         let bid = guard.next_branch_id;
         guard.next_branch_id = bid
             .checked_next()
-            .map_err(|e| AcpError::Io(e.to_string()))?;
+            .map_err(|error| AcpError::Io(error.to_string()))?;
 
         let key = sid.to_string();
         let rec = SessionRecord {
@@ -636,7 +672,7 @@ impl AcpSessionBackend for InMemoryAcpBackend {
         rec.lease_epoch = rec
             .lease_epoch
             .checked_next()
-            .map_err(|e| AcpError::Io(e.to_string()))?;
+            .map_err(|error| AcpError::Io(error.to_string()))?;
         Ok(LoadSessionResult {
             session_id: params.session_id,
             branch_id: rec.branch_id.as_u64(),
@@ -653,19 +689,19 @@ impl AcpSessionBackend for InMemoryAcpBackend {
             .cloned()
             .ok_or_else(|| AcpError::SessionNotFound(params.session_id.clone()))?;
 
-        let new_sid = guard.next_session_id;
-        guard.next_session_id = new_sid
+        let forked_session_id = guard.next_session_id;
+        guard.next_session_id = forked_session_id
             .checked_next()
-            .map_err(|e| AcpError::Io(e.to_string()))?;
-        let new_bid = guard.next_branch_id;
-        guard.next_branch_id = new_bid
+            .map_err(|error| AcpError::Io(error.to_string()))?;
+        let forked_branch_id = guard.next_branch_id;
+        guard.next_branch_id = forked_branch_id
             .checked_next()
-            .map_err(|e| AcpError::Io(e.to_string()))?;
+            .map_err(|error| AcpError::Io(error.to_string()))?;
 
-        let forked_key = new_sid.to_string();
+        let forked_key = forked_session_id.to_string();
         let forked = SessionRecord {
-            session_id: new_sid,
-            branch_id: new_bid,
+            session_id: forked_session_id,
+            branch_id: forked_branch_id,
             lease_epoch: LeaseEpoch::initial(),
             next_run_id: RunId::initial(),
             next_turn_id: TurnId::initial(),
@@ -678,11 +714,15 @@ impl AcpSessionBackend for InMemoryAcpBackend {
         Ok(ForkSessionResult {
             session_id: forked_key,
             parent_session_id: params.session_id,
-            branch_id: new_bid.as_u64(),
+            branch_id: forked_branch_id.as_u64(),
             lease_epoch: LeaseEpoch::initial().as_u64(),
         })
     }
 
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "event sends fail only when the receiver is gone, and the turn result is still returned"
+    )]
     async fn prompt(
         &self,
         params: PromptParams,
@@ -698,15 +738,15 @@ impl AcpSessionBackend for InMemoryAcpBackend {
             let rid = rec.next_run_id;
             rec.next_run_id = rid
                 .checked_next()
-                .map_err(|e| AcpError::Io(e.to_string()))?;
+                .map_err(|error| AcpError::Io(error.to_string()))?;
             let tid = rec.next_turn_id;
             rec.next_turn_id = tid
                 .checked_next()
-                .map_err(|e| AcpError::Io(e.to_string()))?;
+                .map_err(|error| AcpError::Io(error.to_string()))?;
             let cid = rec.next_call_id;
             rec.next_call_id = cid
                 .checked_next()
-                .map_err(|e| AcpError::Io(e.to_string()))?;
+                .map_err(|error| AcpError::Io(error.to_string()))?;
             rec.prompt_history.push(prompt_text.clone());
             (
                 rec.session_id,

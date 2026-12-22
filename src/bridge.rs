@@ -195,7 +195,7 @@ impl AcpPermissionGate {
 
     fn parse_ide_response(
         &self,
-        raw: Value,
+        raw: &Value,
         offered: &[AcpPermissionOption],
         req: &ApprovalRequest,
     ) -> ApprovalDecision {
@@ -205,7 +205,7 @@ impl AcpPermissionGate {
         let camel_id = raw.get("approvalId").and_then(Value::as_str);
         let snake_id = raw.get("approval_id").and_then(Value::as_str);
         let response_approval_id = match (camel_id, snake_id) {
-            (Some(a), Some(b)) if a != b => {
+            (Some(camel), Some(snake)) if camel != snake => {
                 return ApprovalDecision::Denied {
                     reason: "malformed IDE permission response: conflicting `approvalId` and `approval_id` (fail-closed)"
                         .to_owned(),
@@ -268,7 +268,8 @@ impl AcpPermissionGate {
                         decided_at_unix_ms: now,
                     };
                 };
-                let Some(matched) = offered.iter().find(|o| o.option_id == option_id) else {
+                let Some(matched) = offered.iter().find(|option| option.option_id == option_id)
+                else {
                     return ApprovalDecision::Denied {
                         reason: format!(
                             "malformed IDE permission response: unknown optionId `{option_id}` (fail-closed)"
@@ -350,7 +351,9 @@ impl TrustedApprovalChannel for AcpPermissionGate {
         )
         .await
         {
-            Ok(Ok(Some(raw_response))) => Ok(self.parse_ide_response(raw_response, &options, &req)),
+            Ok(Ok(Some(raw_response))) => {
+                Ok(self.parse_ide_response(&raw_response, &options, &req))
+            }
             Ok(Ok(None)) => Ok(ApprovalDecision::Denied {
                 reason: "missing IDE permission response (fail-closed)".to_owned(),
                 hard_denial: false,
@@ -492,7 +495,7 @@ impl AcpClientBridge {
         };
         self.check_operation(&required, "fs_read")?;
         let rel = RelativeResourcePath::parse(raw_relative_path)
-            .map_err(|e| AcpBridgeError::InvalidPath(e.to_string()))?;
+            .map_err(|error| AcpBridgeError::InvalidPath(error.to_string()))?;
         self.transport.read_text_file(&self.session_id, &rel).await
     }
 
@@ -514,7 +517,7 @@ impl AcpClientBridge {
         };
         self.check_operation(&required, "fs_write")?;
         let rel = RelativeResourcePath::parse(raw_relative_path)
-            .map_err(|e| AcpBridgeError::InvalidPath(e.to_string()))?;
+            .map_err(|error| AcpBridgeError::InvalidPath(error.to_string()))?;
         self.transport
             .write_text_file(&self.session_id, &rel, content)
             .await
@@ -564,9 +567,12 @@ impl AcpClientBridge {
     }
 }
 
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "milliseconds since the Unix epoch fit in u64 for about 584 million years"
+)]
 fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
 }

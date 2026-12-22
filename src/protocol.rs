@@ -61,12 +61,7 @@ impl AcpError {
                 message: format!("session not found: {id}"),
                 data: None,
             },
-            Self::NotInitialized => JsonRpcError {
-                code: ERR_INVALID_REQUEST,
-                message: self.to_string(),
-                data: None,
-            },
-            Self::FrameTooLarge { .. } => JsonRpcError {
+            Self::NotInitialized | Self::FrameTooLarge { .. } => JsonRpcError {
                 code: ERR_INVALID_REQUEST,
                 message: self.to_string(),
                 data: None,
@@ -335,14 +330,12 @@ impl PromptParams {
     pub fn combined_text(&self) -> String {
         let mut parts = Vec::new();
         for item in &self.prompt {
-            match item {
-                AcpPromptContent::Text { text } => parts.push(text.as_str()),
-                AcpPromptContent::Resource { text, .. } => parts.push(text.as_str()),
-            }
+            let (AcpPromptContent::Text { text } | AcpPromptContent::Resource { text, .. }) = item;
+            parts.push(text.as_str());
         }
-        if let Some(t) = &self.text {
-            if !t.is_empty() {
-                parts.push(t.as_str());
+        if let Some(fallback) = &self.text {
+            if !fallback.is_empty() {
+                parts.push(fallback.as_str());
             }
         }
         parts.join("\n")
@@ -555,7 +548,7 @@ pub fn map_engine_event_to_acp(session_id: &str, event: &EngineEvent) -> Session
                 let text = output
                     .content_blocks
                     .iter()
-                    .filter_map(|b| match b {
+                    .filter_map(|block| match block {
                         ContentBlock::Text { text } => Some(text.as_str()),
                         _ => None,
                     })
