@@ -270,12 +270,16 @@ impl<B: AcpSessionBackend> AcpServer<B> {
         &self,
         request: CancelParams,
         active_turns: &BTreeMap<String, Arc<TurnState>>,
-    ) -> Result<CancelResult, AcpError> {
+    ) -> Result<CancelResult, AcpError>
+    where
+        B: 'static,
+    {
         // Before the backend is asked, so that the turn cannot start unnoticed in between.
         let early = active_turns
             .get(&canonical_session_key(&request.session_id))
             .filter(|turn| turn.keep_early_cancel(&request));
-        let mut result = self.backend.cancel(request).await;
+        let backend = Arc::clone(&self.backend);
+        let mut result = run_backend_call(async move { backend.cancel(request).await }).await;
         if let Some(turn) = early {
             match &mut result {
                 Ok(answer) if !answer.cancelled => answer.cancelled = true,
@@ -302,7 +306,7 @@ impl<B: AcpSessionBackend> AcpServer<B> {
         let running = call(Arc::clone(&self.backend), parse_params(req.params)?);
         let out_tx = out_tx.clone();
         Ok(tokio::spawn(async move {
-            send_answer(&out_tx, req.id, run_backend_call(running).await).await;
+            send_answer(&out_tx, req.id, to_outcome(run_backend_call(running).await)).await;
         }))
     }
 
@@ -319,7 +323,10 @@ impl<B: AcpSessionBackend> AcpServer<B> {
         &mut self,
         req: JsonRpcRequest,
         active_turns: &BTreeMap<String, Arc<TurnState>>,
-    ) -> Option<JsonRpcResponse> {
+    ) -> Option<JsonRpcResponse>
+    where
+        B: 'static,
+    {
         let id = req.id.clone();
         let method = req.method.as_str();
 
@@ -332,20 +339,15 @@ impl<B: AcpSessionBackend> AcpServer<B> {
         let outcome: Result<Value, JsonRpcError> = match method {
             "initialize" => self.handle_initialize(req.params),
             "_session/steering" => match parse_params::<SteeringParams>(req.params) {
-                Ok(request) => self
-                    .backend
-                    .steer(request)
-                    .await
-                    .and_then(to_json_value)
-                    .map_err(|error| error.to_json_rpc_error()),
+                Ok(request) => {
+                    let backend = Arc::clone(&self.backend);
+                    let steering = async move { backend.steer(request).await };
+                    to_outcome(run_backend_call(steering).await)
+                }
                 Err(error) => Err(error),
             },
             "session/cancel" => match parse_params::<CancelParams>(req.params) {
-                Ok(request) => self
-                    .cancel(request, active_turns)
-                    .await
-                    .and_then(to_json_value)
-                    .map_err(|error| error.to_json_rpc_error()),
+                Ok(request) => to_outcome(self.cancel(request, active_turns).await),
                 Err(error) => Err(error),
             },
             unknown => Err(JsonRpcError {
@@ -371,7 +373,7 @@ impl<B: AcpSessionBackend> AcpServer<B> {
             agent_info: self.agent_info.clone(),
             agent_capabilities: self.agent_capabilities.clone(),
         };
-        to_json_value(result).map_err(|error| error.to_json_rpc_error())
+        to_outcome(Ok(result))
     }
 }
 
@@ -411,23 +413,20 @@ async fn send_answer(
 /// leaving the client waiting for a reply that never comes.
 ///
 /// Dropping the returned future aborts the call.
-async fn run_backend_call<T, F>(call: F) -> Result<Value, JsonRpcError>
+async fn run_backend_call<T, F>(call: F) -> Result<T, AcpError>
 where
-    T: Serialize + Send + 'static,
+    T: Send + 'static,
     F: Future<Output = Result<T, AcpError>> + Send + 'static,
 {
     let mut calls = JoinSet::new();
     calls.spawn(call);
     match calls.join_next().await {
-        Some(Ok(outcome)) => outcome
-            .and_then(to_json_value)
-            .map_err(|error| error.to_json_rpc_error()),
+        Some(Ok(outcome)) => outcome,
         // The panic message can hold request data, so it stays on stderr.
-        Some(Err(_)) | None => Err(JsonRpcError {
+        Some(Err(_)) | None => Err(AcpError::Rpc {
             code: ERR_INTERNAL,
             message: "the agent stopped working on this request because of an internal error"
                 .to_owned(),
-            data: None,
         }),
     }
 }
@@ -440,7 +439,11 @@ fn parse_params<T: DeserializeOwned>(params: Value) -> Result<T, JsonRpcError> {
     })
 }
 
-fn to_json_value<T: Serialize>(value: T) -> Result<Value, AcpError> {
-    serde_json::to_value(value)
-        .map_err(|error| AcpError::Io(format!("serialization error: {error}")))
+fn to_outcome<T: Serialize>(result: Result<T, AcpError>) -> Result<Value, JsonRpcError> {
+    result
+        .and_then(|value| {
+            serde_json::to_value(value)
+                .map_err(|error| AcpError::Io(format!("serialization error: {error}")))
+        })
+        .map_err(|error| error.to_json_rpc_error())
 }

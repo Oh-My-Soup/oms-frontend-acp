@@ -6,7 +6,7 @@ use oms_contracts::EngineEvent;
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use super::{AcpSessionBackend, line_io::send_json_line, run_backend_call};
+use super::{AcpSessionBackend, line_io::send_json_line, run_backend_call, to_outcome};
 use crate::protocol::{
     CancelParams, JsonRpcError, JsonRpcNotification, PromptParams, map_engine_event_to_acp,
 };
@@ -83,7 +83,7 @@ pub(super) async fn run_turn<B: AcpSessionBackend + 'static>(
         reason = "the forwarder only relays updates; the prompt result is reported regardless"
     )]
     let _ = forwarder.await;
-    result
+    to_outcome(result)
 }
 
 async fn forward_events<B: AcpSessionBackend>(

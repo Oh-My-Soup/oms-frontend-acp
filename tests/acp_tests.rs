@@ -1488,19 +1488,12 @@ async fn backend_panic_answers_the_request_with_an_internal_error() {
             panic!("prompt secret-detail");
         }
 
-        async fn steer(&self, params: SteeringParams) -> Result<SteeringResult, AcpError> {
-            Ok(SteeringResult {
-                accepted: true,
-                session_id: params.session_id,
-                run_id: 1,
-            })
+        async fn steer(&self, _params: SteeringParams) -> Result<SteeringResult, AcpError> {
+            panic!("steer secret-detail");
         }
 
-        async fn cancel(&self, params: CancelParams) -> Result<CancelResult, AcpError> {
-            Ok(CancelResult {
-                cancelled: true,
-                session_id: params.session_id,
-            })
+        async fn cancel(&self, _params: CancelParams) -> Result<CancelResult, AcpError> {
+            panic!("cancel secret-detail");
         }
     }
 
@@ -1531,6 +1524,11 @@ async fn backend_panic_answers_the_request_with_an_internal_error() {
             "session/prompt",
             json!({ "sessionId": "sess-1", "text": "hello" }),
         ),
+        (
+            "_session/steering",
+            json!({ "sessionId": "sess-1", "text": "hello" }),
+        ),
+        ("session/cancel", json!({ "sessionId": "sess-1" })),
     ];
     for (id, (method, params)) in (2..).zip(requests) {
         send_rpc(
@@ -1909,12 +1907,12 @@ impl AcpSessionBackend for SilentTurnBackend {
         Err(AcpError::SessionNotFound(params.session_id))
     }
 
-    async fn steer(&self, _params: SteeringParams) -> Result<SteeringResult, AcpError> {
-        panic!("steer secret-detail");
+    async fn steer(&self, params: SteeringParams) -> Result<SteeringResult, AcpError> {
+        Err(AcpError::SessionNotFound(params.session_id))
     }
 
-    async fn cancel(&self, _params: CancelParams) -> Result<CancelResult, AcpError> {
-        panic!("cancel secret-detail");
+    async fn cancel(&self, params: CancelParams) -> Result<CancelResult, AcpError> {
+        Err(AcpError::SessionNotFound(params.session_id))
     }
 }
 
