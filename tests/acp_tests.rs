@@ -1452,3 +1452,149 @@ async fn h24_blocking_session_load_does_not_head_of_line_block_session_cancel() 
     drop(client_w);
     server_task.await.unwrap();
 }
+
+#[tokio::test]
+async fn b3_backend_panic_answers_the_request_with_an_internal_error() {
+    struct PanickingBackend;
+
+    #[async_trait]
+    impl AcpSessionBackend for PanickingBackend {
+        async fn new_session(
+            &self,
+            _params: NewSessionParams,
+        ) -> Result<NewSessionResult, AcpError> {
+            panic!("new_session secret-detail");
+        }
+
+        async fn load_session(
+            &self,
+            _params: LoadSessionParams,
+        ) -> Result<LoadSessionResult, AcpError> {
+            panic!("load_session secret-detail");
+        }
+
+        async fn fork_session(
+            &self,
+            _params: ForkSessionParams,
+        ) -> Result<ForkSessionResult, AcpError> {
+            panic!("fork_session secret-detail");
+        }
+
+        async fn prompt(
+            &self,
+            _params: PromptParams,
+            _event_tx: tokio::sync::mpsc::Sender<oms_contracts::EngineEvent>,
+        ) -> Result<PromptResult, AcpError> {
+            panic!("prompt secret-detail");
+        }
+
+        async fn steer(&self, params: SteeringParams) -> Result<SteeringResult, AcpError> {
+            Ok(SteeringResult {
+                accepted: true,
+                session_id: params.session_id,
+                run_id: 1,
+            })
+        }
+
+        async fn cancel(&self, params: CancelParams) -> Result<CancelResult, AcpError> {
+            Ok(CancelResult {
+                cancelled: true,
+                session_id: params.session_id,
+            })
+        }
+    }
+
+    let mut server = AcpServer::new(Arc::new(PanickingBackend));
+    let (mut client_w, server_r) = tokio::io::duplex(64 * 1024);
+    let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+    let mut client_r = BufReader::new(client_r);
+
+    let server_task = tokio::spawn(async move {
+        server
+            .serve(BufReader::new(server_r), server_w)
+            .await
+            .expect("ACP server clean exit");
+    });
+
+    send_rpc(
+        &mut client_w,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+    )
+    .await;
+    assert_eq!(read_rpc(&mut client_r).await["id"], json!(1));
+
+    let requests = [
+        ("session/new", json!({})),
+        ("session/load", json!({ "sessionId": "sess-1" })),
+        ("session/fork", json!({ "sessionId": "sess-1" })),
+        (
+            "session/prompt",
+            json!({ "sessionId": "sess-1", "text": "hello" }),
+        ),
+    ];
+    for (id, (method, params)) in (2..).zip(requests) {
+        send_rpc(
+            &mut client_w,
+            json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }),
+        )
+        .await;
+        let response = tokio::time::timeout(Duration::from_secs(5), read_rpc(&mut client_r))
+            .await
+            .unwrap_or_else(|_| panic!("no response to `{method}` after a backend panic"));
+        assert_eq!(response["id"], json!(id), "{method}: {response}");
+        assert_eq!(
+            response["error"]["code"],
+            json!(oms_frontend_acp::protocol::ERR_INTERNAL),
+            "{method}: {response}"
+        );
+        assert!(
+            !response.to_string().contains("secret-detail"),
+            "{method}: {response}"
+        );
+    }
+
+    drop(client_w);
+    server_task.await.unwrap();
+}
+
+#[tokio::test]
+async fn r7_permission_request_carries_the_whole_multi_line_summary() {
+    struct RecordingResponder {
+        seen: tokio::sync::Mutex<Option<AcpPermissionRequest>>,
+    }
+
+    #[async_trait]
+    impl AcpPermissionResponder for RecordingResponder {
+        async fn request_permission(
+            &self,
+            req: AcpPermissionRequest,
+        ) -> Result<Option<Value>, AcpBridgeError> {
+            *self.seen.lock().await = Some(req);
+            Ok(None)
+        }
+    }
+
+    let summary = format!(
+        "Approve tool `shell` (call 1)\ncommand: set -e\nrm -rf build\n{}\ncwd: /工作",
+        "x".repeat(4096)
+    );
+    let mut request = make_approval_req(ApprovalSeverity::Medium, vec![]);
+    request.summary.clone_from(&summary);
+
+    let responder = Arc::new(RecordingResponder {
+        seen: tokio::sync::Mutex::new(None),
+    });
+    let shared: Arc<dyn AcpPermissionResponder> = responder.clone();
+    let gate = AcpPermissionGate::new(shared, AcpPermissionPolicy::default());
+    let decision = gate.request_approval(request).await.unwrap();
+    assert!(
+        matches!(decision, ApprovalDecision::Denied { .. }),
+        "{decision:?}"
+    );
+
+    let sent = responder.seen.lock().await.take().expect("request sent");
+    let wire = serde_json::to_string(&sent).unwrap();
+    assert!(!wire.contains('\n'), "frames are newline-delimited");
+    let received: Value = serde_json::from_str(&wire).unwrap();
+    assert_eq!(received["summary"], json!(summary));
+}

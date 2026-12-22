@@ -1,7 +1,7 @@
 //! Agent Client Protocol (ACP) JSON-RPC 2.0 server running over any `AsyncBufRead + AsyncWrite`
 //! (isolating stdout strictly for JSON-RPC frames; RFC-0001 §4.4 Slot 6).
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, future::Future, sync::Arc};
 
 use async_trait::async_trait;
 use oms_contracts::{
@@ -13,15 +13,17 @@ use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt},
     sync::{Mutex, mpsc},
+    task::JoinSet,
 };
 
 use crate::protocol::{
     ACP_PROTOCOL_VERSION, AcpAgentCapabilities, AcpClientCapabilities, AcpError, AgentInfo,
-    CancelParams, CancelResult, ERR_INVALID_PARAMS, ERR_INVALID_REQUEST, ERR_METHOD_NOT_FOUND,
-    ERR_PARSE, ForkSessionParams, ForkSessionResult, InitializeParams, InitializeResult,
-    JSONRPC_VERSION, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
-    LoadSessionParams, LoadSessionResult, MAX_ACP_LINE_BYTES, NewSessionParams, NewSessionResult,
-    PromptParams, PromptResult, SteeringParams, SteeringResult, map_engine_event_to_acp,
+    CancelParams, CancelResult, ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_INVALID_REQUEST,
+    ERR_METHOD_NOT_FOUND, ERR_PARSE, ForkSessionParams, ForkSessionResult, InitializeParams,
+    InitializeResult, JSONRPC_VERSION, JsonRpcError, JsonRpcNotification, JsonRpcRequest,
+    JsonRpcResponse, LoadSessionParams, LoadSessionResult, MAX_ACP_LINE_BYTES, NewSessionParams,
+    NewSessionResult, PromptParams, PromptResult, SteeringParams, SteeringResult,
+    map_engine_event_to_acp,
 };
 
 /// Canonicalize numeric session ID aliases (`sess-<n>`, `session:<n>`, `session-<n>`,
@@ -270,11 +272,9 @@ impl<B: AcpSessionBackend> AcpServer<B> {
                 let handle = match req.method.as_str() {
                     "session/load" => match parse_params::<LoadSessionParams>(req.params) {
                         Ok(params) => tokio::spawn(async move {
-                            let outcome = backend
-                                .load_session(params)
-                                .await
-                                .and_then(to_json_value)
-                                .map_err(|error| error.to_json_rpc_error());
+                            let outcome =
+                                run_backend_call(async move { backend.load_session(params).await })
+                                    .await;
                             if let Some(req_id) = id {
                                 let resp = match outcome {
                                     Ok(val) => JsonRpcResponse::ok(req_id, val),
@@ -297,11 +297,9 @@ impl<B: AcpSessionBackend> AcpServer<B> {
                     },
                     "session/new" => match parse_params::<NewSessionParams>(req.params) {
                         Ok(params) => tokio::spawn(async move {
-                            let outcome = backend
-                                .new_session(params)
-                                .await
-                                .and_then(to_json_value)
-                                .map_err(|error| error.to_json_rpc_error());
+                            let outcome =
+                                run_backend_call(async move { backend.new_session(params).await })
+                                    .await;
                             if let Some(req_id) = id {
                                 let resp = match outcome {
                                     Ok(val) => JsonRpcResponse::ok(req_id, val),
@@ -324,11 +322,9 @@ impl<B: AcpSessionBackend> AcpServer<B> {
                     },
                     "session/fork" => match parse_params::<ForkSessionParams>(req.params) {
                         Ok(params) => tokio::spawn(async move {
-                            let outcome = backend
-                                .fork_session(params)
-                                .await
-                                .and_then(to_json_value)
-                                .map_err(|error| error.to_json_rpc_error());
+                            let outcome =
+                                run_backend_call(async move { backend.fork_session(params).await })
+                                    .await;
                             if let Some(req_id) = id {
                                 let resp = match outcome {
                                     Ok(val) => JsonRpcResponse::ok(req_id, val),
@@ -462,7 +458,32 @@ impl<B: AcpSessionBackend> AcpServer<B> {
     }
 }
 
-async fn run_prompt_task<B: AcpSessionBackend>(
+/// Run a backend call in its own task, so that a panic becomes an error response instead of
+/// leaving the client waiting for a reply that never comes.
+///
+/// Dropping the returned future aborts the call.
+async fn run_backend_call<T, F>(call: F) -> Result<Value, JsonRpcError>
+where
+    T: Serialize + Send + 'static,
+    F: Future<Output = Result<T, AcpError>> + Send + 'static,
+{
+    let mut calls = JoinSet::new();
+    calls.spawn(call);
+    match calls.join_next().await {
+        Some(Ok(outcome)) => outcome
+            .and_then(to_json_value)
+            .map_err(|error| error.to_json_rpc_error()),
+        // The panic message can hold request data, so it stays on stderr.
+        Some(Err(_)) | None => Err(JsonRpcError {
+            code: ERR_INTERNAL,
+            message: "the agent stopped working on this request because of an internal error"
+                .to_owned(),
+            data: None,
+        }),
+    }
+}
+
+async fn run_prompt_task<B: AcpSessionBackend + 'static>(
     backend: Arc<B>,
     params: PromptParams,
     out_tx: mpsc::Sender<String>,
@@ -483,7 +504,7 @@ async fn run_prompt_task<B: AcpSessionBackend>(
         }
     });
 
-    let result = backend.prompt(params, tx).await;
+    let result = run_backend_call(async move { backend.prompt(params, tx).await }).await;
     // Ensure all streamed `session/update` notifications enqueue before sending PromptResult!
     #[expect(
         clippy::let_underscore_must_use,
@@ -492,8 +513,6 @@ async fn run_prompt_task<B: AcpSessionBackend>(
     let _ = forwarder.await;
 
     result
-        .and_then(to_json_value)
-        .map_err(|error| error.to_json_rpc_error())
 }
 
 fn parse_params<T: DeserializeOwned>(params: Value) -> Result<T, JsonRpcError> {
