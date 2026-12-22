@@ -41,8 +41,9 @@ pub fn canonical_session_key(raw: &str) -> String {
         .or_else(|| trimmed.strip_prefix("session:"))
         .or_else(|| trimmed.strip_prefix("session-"))
         .unwrap_or(trimmed);
-    if let Ok(num) = num_str.parse::<u64>() {
-        if num > 0 {
+    // `parse` alone also accepts a sign.
+    if num_str.starts_with(|first: char| first.is_ascii_digit()) {
+        if let Ok(num @ 1..) = num_str.parse::<u64>() {
             return format!("sess-{num}");
         }
     }

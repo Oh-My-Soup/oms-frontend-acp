@@ -1167,6 +1167,10 @@ async fn canonical_session_id_aliases_cannot_bypass_prompt_serialization() {
     assert_eq!(canonical_session_key("001"), "sess-1");
     assert_eq!(canonical_session_key("sess-2"), "sess-2");
     assert_eq!(canonical_session_key("session:live"), "session:live");
+    // These are no numbers, so they must not name session 1.
+    for other in ["+1", "sess-+1", "-1", "0", "sess-0", "sess-"] {
+        assert_eq!(canonical_session_key(other), other);
+    }
 
     let prompt_started = Arc::new(tokio::sync::Notify::new());
     let cancel_signal = Arc::new(tokio::sync::Notify::new());
