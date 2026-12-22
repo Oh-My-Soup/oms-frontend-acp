@@ -164,7 +164,16 @@ impl AcpPermissionGate {
                 CapabilitySpec::Delegate { .. } => {
                     return Some("delegation escalation cannot be approved via IDE bridge");
                 }
-                _ => {}
+                CapabilitySpec::ProcessSpawn {
+                    allow_network: false,
+                    ..
+                }
+                | CapabilitySpec::FsRead { .. }
+                | CapabilitySpec::FsWrite { .. }
+                | CapabilitySpec::NetworkConnect { .. }
+                | CapabilitySpec::SessionRead { .. }
+                | CapabilitySpec::SessionAppend { .. }
+                | CapabilitySpec::ArtifactRead { .. } => {}
             }
         }
         None
