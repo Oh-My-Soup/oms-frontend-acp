@@ -21,12 +21,13 @@ pub use bridge::{
     AcpTerminalOutput,
 };
 pub use protocol::{
-    ACP_PROTOCOL_VERSION, AcpAgentCapabilities, AcpClientCapabilities, AcpError, AcpFsCapabilities,
-    AcpPromptContent, AcpTextChunk, AgentInfo, CancelParams, CancelResult, ClientInfo,
-    ForkSessionParams, ForkSessionResult, InitializeParams, InitializeResult, JSONRPC_VERSION,
-    JsonRpcError, JsonRpcId, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
-    LoadSessionParams, LoadSessionResult, MAX_ACP_LINE_BYTES, NewSessionParams, NewSessionResult,
-    PromptCapabilities, PromptParams, PromptResult, SessionUpdate, SessionUpdateNotification,
-    SteeringParams, SteeringResult, finish_reason_to_stop_reason, map_engine_event_to_acp,
+    ACP_PROTOCOL_VERSION, AcpAgentCapabilities, AcpClientCapabilities, AcpEmbeddedResource,
+    AcpError, AcpFsCapabilities, AcpPromptContent, AcpTextChunk, AgentInfo, CancelParams,
+    CancelResult, ClientInfo, ForkSessionParams, ForkSessionResult, InitializeParams,
+    InitializeResult, JSONRPC_VERSION, JsonRpcError, JsonRpcId, JsonRpcNotification,
+    JsonRpcRequest, JsonRpcResponse, LoadSessionParams, LoadSessionResult, MAX_ACP_LINE_BYTES,
+    NewSessionParams, NewSessionResult, PromptCapabilities, PromptParams, PromptResult,
+    SessionUpdate, SessionUpdateNotification, SteeringParams, SteeringResult,
+    finish_reason_to_stop_reason, map_engine_event_to_acp,
 };
 pub use server::{AcpServer, AcpSessionBackend, InMemoryAcpBackend, canonical_session_key};

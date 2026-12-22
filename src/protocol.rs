@@ -317,12 +317,47 @@ pub struct ForkSessionResult {
     pub lease_epoch: u64,
 }
 
+/// Embedded resource body inside the nested ACP `resource` content block form.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AcpEmbeddedResource {
+    pub uri: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+}
+
 /// Content item inside `session/prompt`.
+///
+/// Accepts plain `text` blocks, both the flat (`{type: "resource", uri, text}`) and standard
+/// nested (`{type: "resource", resource: {uri, text, mimeType?}}`) embedded-resource forms, and
+/// `resource_link` blocks (`{type: "resource_link", uri, name?, title?, description?}`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AcpPromptContent {
-    Text { text: String },
-    Resource { uri: String, text: String },
+    Text {
+        text: String,
+    },
+    Resource {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        uri: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resource: Option<AcpEmbeddedResource>,
+    },
+    ResourceLink {
+        uri: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        #[serde(default, alias = "mimeType", skip_serializing_if = "Option::is_none")]
+        mime_type: Option<String>,
+    },
 }
 
 /// Parameters for `session/prompt`.
@@ -339,14 +374,52 @@ pub struct PromptParams {
 impl PromptParams {
     /// Extract combined user prompt text across structured content blocks and fallback `text`.
     pub fn combined_text(&self) -> String {
-        let mut parts = Vec::new();
+        let mut parts: Vec<String> = Vec::new();
         for item in &self.prompt {
-            let (AcpPromptContent::Text { text } | AcpPromptContent::Resource { text, .. }) = item;
-            parts.push(text.as_str());
+            match item {
+                AcpPromptContent::Text { text } => parts.push(text.clone()),
+                AcpPromptContent::Resource {
+                    uri,
+                    text,
+                    resource,
+                } => {
+                    if let Some(embedded) = resource {
+                        if let Some(body) = embedded.text.as_deref().filter(|val| !val.is_empty()) {
+                            parts.push(body.to_owned());
+                        } else if !embedded.uri.is_empty() {
+                            parts.push(embedded.uri.clone());
+                        }
+                    } else if let Some(body) = text.as_deref().filter(|val| !val.is_empty()) {
+                        parts.push(body.to_owned());
+                    } else if let Some(fallback_uri) = uri.as_deref().filter(|val| !val.is_empty())
+                    {
+                        parts.push(fallback_uri.to_owned());
+                    }
+                }
+                AcpPromptContent::ResourceLink {
+                    uri,
+                    name,
+                    title,
+                    description,
+                    ..
+                } => {
+                    let label = title
+                        .as_deref()
+                        .or(name.as_deref())
+                        .filter(|val| !val.is_empty());
+                    let desc = description.as_deref().filter(|val| !val.is_empty());
+                    match (label, desc) {
+                        (Some(lbl), Some(note)) => parts.push(format!("{lbl} ({uri}): {note}")),
+                        (Some(lbl), None) => parts.push(format!("{lbl} ({uri})")),
+                        (None, Some(note)) => parts.push(format!("{uri}: {note}")),
+                        (None, None) => parts.push(uri.clone()),
+                    }
+                }
+            }
         }
         if let Some(fallback) = &self.text {
             if !fallback.is_empty() {
-                parts.push(fallback.as_str());
+                parts.push(fallback.clone());
             }
         }
         parts.join("\n")
@@ -672,5 +745,40 @@ pub fn map_engine_event_to_acp(session_id: &str, event: &EngineEvent) -> Session
     SessionUpdateNotification {
         session_id: session_id.to_owned(),
         update,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prompt_params_accepts_text_flat_and_nested_resources_and_resource_links() {
+        let raw = json!({
+            "sessionId": "s1",
+            "prompt": [
+                { "type": "text", "text": "Review these files:" },
+                { "type": "resource", "uri": "file:///flat.rs", "text": "fn flat() {}" },
+                {
+                    "type": "resource",
+                    "resource": {
+                        "uri": "file:///nested.rs",
+                        "mimeType": "text/x-rust",
+                        "text": "fn nested() {}"
+                    }
+                },
+                {
+                    "type": "resource_link",
+                    "uri": "file:///linked.rs",
+                    "name": "linked.rs",
+                    "description": "helper module"
+                }
+            ]
+        });
+        let params: PromptParams = serde_json::from_value(raw).unwrap();
+        assert_eq!(
+            params.combined_text(),
+            "Review these files:\nfn flat() {}\nfn nested() {}\nlinked.rs (file:///linked.rs): helper module"
+        );
     }
 }
