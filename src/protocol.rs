@@ -24,7 +24,6 @@ pub const ERR_INVALID_REQUEST: i32 = -32600;
 pub const ERR_METHOD_NOT_FOUND: i32 = -32601;
 pub const ERR_INVALID_PARAMS: i32 = -32602;
 pub const ERR_INTERNAL: i32 = -32603;
-pub const ERR_REQUEST_CANCELLED: i32 = -32800;
 
 /// Errors raised during ACP JSON-RPC framing or session method execution.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
