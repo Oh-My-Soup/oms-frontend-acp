@@ -1,3 +1,5 @@
+use std::{sync::Arc, time::Duration};
+
 use async_trait::async_trait;
 use oms_contracts::{
     ApprovalDecision, ApprovalRequest, ApprovalSeverity, ArtifactDigest, AuthorizationBinding,
@@ -6,19 +8,17 @@ use oms_contracts::{
     SecretHandleId, SessionId, SpeculationClass,
 };
 use oms_frontend_acp::{
-    canonical_session_key, map_engine_event_to_acp, AcpBridgeError, AcpClientBridge,
-    AcpClientCapabilities, AcpClientTransport, AcpError, AcpFsCapabilities, AcpPermissionGate,
-    AcpPermissionPolicy, AcpPermissionRequest, AcpPermissionResponder, AcpServer,
-    AcpSessionBackend, AcpTerminalOutput, AcpTextChunk, CancelParams, CancelResult,
-    ForkSessionParams, ForkSessionResult, InMemoryAcpBackend, LoadSessionParams, LoadSessionResult,
-    NewSessionParams, NewSessionResult, PromptParams, PromptResult, SessionUpdate, SteeringParams,
-    SteeringResult,
+    AcpBridgeError, AcpClientBridge, AcpClientCapabilities, AcpClientTransport, AcpError,
+    AcpFsCapabilities, AcpPermissionGate, AcpPermissionPolicy, AcpPermissionRequest,
+    AcpPermissionResponder, AcpServer, AcpSessionBackend, AcpTerminalOutput, AcpTextChunk,
+    CancelParams, CancelResult, ForkSessionParams, ForkSessionResult, InMemoryAcpBackend,
+    LoadSessionParams, LoadSessionResult, NewSessionParams, NewSessionResult, PromptParams,
+    PromptResult, SessionUpdate, SteeringParams, SteeringResult, canonical_session_key,
+    map_engine_event_to_acp,
 };
 use oms_kernel::{CapFlags, CapabilitySet, ResourceScope};
 use oms_sdk::TrustedApprovalChannel;
-use serde_json::{json, Value};
-use std::sync::Arc;
-use std::time::Duration;
+use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 #[test]
@@ -262,7 +262,9 @@ impl AcpPermissionResponder for MockResponder {
             MockResponderMode::Return(v) => Ok(v.clone()),
             MockResponderMode::Delay(d) => {
                 tokio::time::sleep(*d).await;
-                Ok(Some(json!({ "outcome": { "outcome": "selected", "optionId": "allow_once" } })))
+                Ok(Some(
+                    json!({ "outcome": { "outcome": "selected", "optionId": "allow_once" } }),
+                ))
             }
             MockResponderMode::Error => Err(AcpBridgeError::Transport("broken pipe".to_owned())),
         }
@@ -302,7 +304,10 @@ async fn permission_gate_fails_closed_on_missing_malformed_timeout_error_and_hig
         }),
         AcpPermissionPolicy::default(),
     );
-    let dec = gate_missing.request_approval(normal_req.clone()).await.unwrap();
+    let dec = gate_missing
+        .request_approval(normal_req.clone())
+        .await
+        .unwrap();
     assert!(matches!(dec, ApprovalDecision::Denied { .. }), "{dec:?}");
 
     // 2. Malformed JSON response -> Denied
@@ -312,7 +317,10 @@ async fn permission_gate_fails_closed_on_missing_malformed_timeout_error_and_hig
         }),
         AcpPermissionPolicy::default(),
     );
-    let dec = gate_malformed.request_approval(normal_req.clone()).await.unwrap();
+    let dec = gate_malformed
+        .request_approval(normal_req.clone())
+        .await
+        .unwrap();
     assert!(matches!(dec, ApprovalDecision::Denied { .. }), "{dec:?}");
 
     // 3. Unknown optionId forged by buggy IDE -> Denied
@@ -324,7 +332,10 @@ async fn permission_gate_fails_closed_on_missing_malformed_timeout_error_and_hig
         }),
         AcpPermissionPolicy::default(),
     );
-    let dec = gate_unknown_opt.request_approval(normal_req.clone()).await.unwrap();
+    let dec = gate_unknown_opt
+        .request_approval(normal_req.clone())
+        .await
+        .unwrap();
     assert!(matches!(dec, ApprovalDecision::Denied { .. }), "{dec:?}");
 
     // 4. Timeout -> Denied
@@ -337,7 +348,10 @@ async fn permission_gate_fails_closed_on_missing_malformed_timeout_error_and_hig
             ..AcpPermissionPolicy::default()
         },
     );
-    let dec = gate_timeout.request_approval(normal_req.clone()).await.unwrap();
+    let dec = gate_timeout
+        .request_approval(normal_req.clone())
+        .await
+        .unwrap();
     assert!(matches!(dec, ApprovalDecision::Denied { .. }), "{dec:?}");
 
     // 5. Transport error -> Denied
@@ -362,7 +376,13 @@ async fn permission_gate_fails_closed_on_missing_malformed_timeout_error_and_hig
     let critical_req = make_approval_req(ApprovalSeverity::Critical, vec![]);
     let dec_crit = gate_allow.request_approval(critical_req).await.unwrap();
     assert!(
-        matches!(dec_crit, ApprovalDecision::Denied { hard_denial: true, .. }),
+        matches!(
+            dec_crit,
+            ApprovalDecision::Denied {
+                hard_denial: true,
+                ..
+            }
+        ),
         "{dec_crit:?}"
     );
 
@@ -376,7 +396,13 @@ async fn permission_gate_fails_closed_on_missing_malformed_timeout_error_and_hig
     );
     let dec_sec = gate_allow.request_approval(secret_req).await.unwrap();
     assert!(
-        matches!(dec_sec, ApprovalDecision::Denied { hard_denial: true, .. }),
+        matches!(
+            dec_sec,
+            ApprovalDecision::Denied {
+                hard_denial: true,
+                ..
+            }
+        ),
         "{dec_sec:?}"
     );
 
@@ -389,12 +415,21 @@ async fn permission_gate_fails_closed_on_missing_malformed_timeout_error_and_hig
     );
     let dec_spawn = gate_allow.request_approval(net_spawn_req).await.unwrap();
     assert!(
-        matches!(dec_spawn, ApprovalDecision::Denied { hard_denial: true, .. }),
+        matches!(
+            dec_spawn,
+            ApprovalDecision::Denied {
+                hard_denial: true,
+                ..
+            }
+        ),
         "{dec_spawn:?}"
     );
 
     // 7. Valid medium-risk allow_once succeeds bound to exact AuthorizationBinding
-    let dec_ok = gate_allow.request_approval(normal_req.clone()).await.unwrap();
+    let dec_ok = gate_allow
+        .request_approval(normal_req.clone())
+        .await
+        .unwrap();
     match dec_ok {
         ApprovalDecision::ApprovedOnce { binding, .. } => assert_eq!(binding, normal_req.binding),
         other => panic!("expected ApprovedOnce, got {other:?}"),
@@ -560,7 +595,10 @@ async fn attenuated_client_bridge_enforces_kernel_non_amplification() {
     )
     .err()
     .expect("secret_use must never be delegated to IDE bridge");
-    assert_eq!(err, AcpBridgeError::DisallowedBridgeCapability("secret_use"));
+    assert_eq!(
+        err,
+        AcpBridgeError::DisallowedBridgeCapability("secret_use")
+    );
 
     // 5. Valid attenuated bridge G_bridge ⊆ G_session succeeds and enforces scope & path traversal!
     let bridge = AcpClientBridge::attenuate(
@@ -571,7 +609,11 @@ async fn attenuated_client_bridge_enforces_kernel_non_amplification() {
         Arc::clone(&transport),
     )
     .expect("valid attenuated subset succeeds");
-    assert!(bridge.effective_capabilities().subset_of(&session_authority));
+    assert!(
+        bridge
+            .effective_capabilities()
+            .subset_of(&session_authority)
+    );
 
     // Permitted read inside scope 42 works
     let text = bridge
@@ -1006,6 +1048,7 @@ async fn h7_m7_map_engine_event_reasoning_delta_and_turn_failed() {
                 lease_epoch: 1,
             })
         }
+
         async fn load_session(&self, p: LoadSessionParams) -> Result<LoadSessionResult, AcpError> {
             Ok(LoadSessionResult {
                 session_id: p.session_id,
@@ -1014,6 +1057,7 @@ async fn h7_m7_map_engine_event_reasoning_delta_and_turn_failed() {
                 loaded: true,
             })
         }
+
         async fn fork_session(&self, p: ForkSessionParams) -> Result<ForkSessionResult, AcpError> {
             Ok(ForkSessionResult {
                 session_id: "sess-2".to_owned(),
@@ -1022,6 +1066,7 @@ async fn h7_m7_map_engine_event_reasoning_delta_and_turn_failed() {
                 lease_epoch: 1,
             })
         }
+
         async fn prompt(
             &self,
             _p: PromptParams,
@@ -1053,6 +1098,7 @@ async fn h7_m7_map_engine_event_reasoning_delta_and_turn_failed() {
                 .await;
             Err(AcpError::Io("upstream reset".to_owned()))
         }
+
         async fn steer(&self, p: SteeringParams) -> Result<SteeringResult, AcpError> {
             Ok(SteeringResult {
                 accepted: true,
@@ -1060,6 +1106,7 @@ async fn h7_m7_map_engine_event_reasoning_delta_and_turn_failed() {
                 run_id: 1,
             })
         }
+
         async fn cancel(&self, p: CancelParams) -> Result<CancelResult, AcpError> {
             Ok(CancelResult {
                 cancelled: true,
@@ -1123,7 +1170,10 @@ async fn h7_m7_map_engine_event_reasoning_delta_and_turn_failed() {
         .iter()
         .map(|u| u["sessionUpdate"].as_str().unwrap())
         .collect();
-    assert_eq!(kinds, vec!["turn_started", "agent_thought_chunk", "turn_failed"]);
+    assert_eq!(
+        kinds,
+        vec!["turn_started", "agent_thought_chunk", "turn_failed"]
+    );
     assert_eq!(updates[1]["content"]["text"], json!("step 1: check config"));
     assert_eq!(updates[2]["code"], json!("PROVIDER_UNAVAILABLE"));
     assert!(final_resp["error"].is_object());
@@ -1200,7 +1250,12 @@ async fn h23_canonical_session_id_aliases_cannot_bypass_prompt_serialization() {
         .expect("prompt must start");
 
     // Attempt concurrent prompts using every alias form of session 1: ALL MUST BE REJECTED!
-    for (req_id, alias) in [(3, "1"), (4, "session:1"), (5, "session-1"), (6, " sess-1 ")] {
+    for (req_id, alias) in [
+        (3, "1"),
+        (4, "session:1"),
+        (5, "session-1"),
+        (6, " sess-1 "),
+    ] {
         send(
             &mut client_w,
             json!({
@@ -1284,6 +1339,7 @@ async fn h24_blocking_session_load_does_not_head_of_line_block_session_cancel() 
                 lease_epoch: 1,
             })
         }
+
         async fn load_session(&self, p: LoadSessionParams) -> Result<LoadSessionResult, AcpError> {
             self.load_started.notify_one();
             let _guard = self.session_lock.lock().await;
@@ -1294,6 +1350,7 @@ async fn h24_blocking_session_load_does_not_head_of_line_block_session_cancel() 
                 loaded: true,
             })
         }
+
         async fn fork_session(&self, p: ForkSessionParams) -> Result<ForkSessionResult, AcpError> {
             Ok(ForkSessionResult {
                 session_id: "sess-2".to_owned(),
@@ -1302,6 +1359,7 @@ async fn h24_blocking_session_load_does_not_head_of_line_block_session_cancel() 
                 lease_epoch: 1,
             })
         }
+
         async fn prompt(
             &self,
             _p: PromptParams,
@@ -1316,6 +1374,7 @@ async fn h24_blocking_session_load_does_not_head_of_line_block_session_cancel() 
                 turn_id: 1,
             })
         }
+
         async fn steer(&self, p: SteeringParams) -> Result<SteeringResult, AcpError> {
             Ok(SteeringResult {
                 accepted: true,
@@ -1323,6 +1382,7 @@ async fn h24_blocking_session_load_does_not_head_of_line_block_session_cancel() 
                 run_id: 1,
             })
         }
+
         async fn cancel(&self, p: CancelParams) -> Result<CancelResult, AcpError> {
             self.cancel_signal.notify_waiters();
             Ok(CancelResult {

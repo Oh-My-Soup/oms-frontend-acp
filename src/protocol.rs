@@ -6,7 +6,7 @@ use oms_contracts::{
     ToolOutcome,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use thiserror::Error;
 
 /// JSON-RPC version string mandated by JSON-RPC 2.0.
@@ -503,10 +503,7 @@ fn finish_reason_to_stop_reason(reason: ProviderFinishReason) -> &'static str {
 }
 
 /// Deterministically map an [`oms_contracts::EngineEvent`] into an ACP `session/update` notification.
-pub fn map_engine_event_to_acp(
-    session_id: &str,
-    event: &EngineEvent,
-) -> SessionUpdateNotification {
+pub fn map_engine_event_to_acp(session_id: &str, event: &EngineEvent) -> SessionUpdateNotification {
     let update = match event {
         EngineEvent::SessionReady {
             branch_id,

@@ -1,26 +1,28 @@
 //! Agent Client Protocol (ACP) JSON-RPC 2.0 server running over any `AsyncBufRead + AsyncWrite`
 //! (isolating stdout strictly for JSON-RPC frames; RFC-0001 §4.4 Slot 6).
 
-use crate::protocol::{
-    map_engine_event_to_acp, AcpAgentCapabilities, AcpClientCapabilities, AcpError, AgentInfo,
-    CancelParams, CancelResult, ForkSessionParams, ForkSessionResult, InitializeParams,
-    InitializeResult, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
-    LoadSessionParams, LoadSessionResult, NewSessionParams, NewSessionResult, PromptParams,
-    PromptResult, SteeringParams, SteeringResult, ACP_PROTOCOL_VERSION, ERR_INVALID_PARAMS,
-    ERR_INVALID_REQUEST, ERR_METHOD_NOT_FOUND, ERR_PARSE, JSONRPC_VERSION, MAX_ACP_LINE_BYTES,
-};
+use std::{collections::BTreeMap, sync::Arc};
+
 use async_trait::async_trait;
 use oms_contracts::{
     BranchId, EffectLifecycleState, EngineEvent, LeaseEpoch, LogicalCallId, ProviderFinishReason,
     RunId, SessionId, ToolOutcome, ToolOutput, ToolProgressUpdate, ToolResultBlock, TurnId,
 };
-use serde::de::DeserializeOwned;
-use serde::Serialize;
-use serde_json::{json, Value};
-use std::collections::BTreeMap;
-use std::sync::Arc;
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{mpsc, Mutex};
+use serde::{Serialize, de::DeserializeOwned};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt},
+    sync::{Mutex, mpsc},
+};
+
+use crate::protocol::{
+    ACP_PROTOCOL_VERSION, AcpAgentCapabilities, AcpClientCapabilities, AcpError, AgentInfo,
+    CancelParams, CancelResult, ERR_INVALID_PARAMS, ERR_INVALID_REQUEST, ERR_METHOD_NOT_FOUND,
+    ERR_PARSE, ForkSessionParams, ForkSessionResult, InitializeParams, InitializeResult,
+    JSONRPC_VERSION, JsonRpcError, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
+    LoadSessionParams, LoadSessionResult, MAX_ACP_LINE_BYTES, NewSessionParams, NewSessionResult,
+    PromptParams, PromptResult, SteeringParams, SteeringResult, map_engine_event_to_acp,
+};
 
 /// Canonicalize numeric session ID aliases (`sess-<n>`, `session:<n>`, `session-<n>`,
 /// or bare positive `<n>`) into a single key `sess-<n>` for per-session concurrency
@@ -514,10 +516,7 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     Ok(n)
 }
 
-async fn send_json_line<T: Serialize>(
-    tx: &mpsc::Sender<String>,
-    msg: &T,
-) -> Result<(), AcpError> {
+async fn send_json_line<T: Serialize>(tx: &mpsc::Sender<String>, msg: &T) -> Result<(), AcpError> {
     let mut payload =
         serde_json::to_string(msg).map_err(|e| AcpError::Io(format!("serialize failed: {e}")))?;
     payload.push('\n');
@@ -709,7 +708,14 @@ impl AcpSessionBackend for InMemoryAcpBackend {
                 .checked_next()
                 .map_err(|e| AcpError::Io(e.to_string()))?;
             rec.prompt_history.push(prompt_text.clone());
-            (rec.session_id, rec.branch_id, rec.lease_epoch, rid, tid, cid)
+            (
+                rec.session_id,
+                rec.branch_id,
+                rec.lease_epoch,
+                rid,
+                tid,
+                cid,
+            )
         };
 
         let _ = event_tx

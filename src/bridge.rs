@@ -2,19 +2,23 @@
 //! enforcing `oms_kernel::delegate_capabilities` so IDE-delegated FS/terminal operations
 //! strictly satisfy `G_bridge ⊆ G_session`.
 
-use crate::protocol::AcpClientCapabilities;
+use std::{
+    sync::Arc,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
 use async_trait::async_trait;
 use oms_contracts::{
     ApprovalDecision, ApprovalRequest, ApprovalSeverity, CapabilitySpec, ExecutionContextScope,
     RelativeResourcePath,
 };
-use oms_kernel::{delegate_capabilities, CapFlags, CapabilitySet, KernelError, ResourceScope};
+use oms_kernel::{CapFlags, CapabilitySet, KernelError, ResourceScope, delegate_capabilities};
 use oms_sdk::{SdkError, TrustedApprovalChannel};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use thiserror::Error;
+
+use crate::protocol::AcpClientCapabilities;
 
 /// Errors raised by [`AcpClientBridge`] capability attenuation or delegated execution.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -22,7 +26,9 @@ pub enum AcpBridgeError {
     #[error("session authority lacks delegation permission (oms-kernel::DelegationDenied)")]
     DelegationDenied,
 
-    #[error("capability amplification rejected: requested bridge authority is not a subset of session authority (oms-kernel::AuthorityAmplification)")]
+    #[error(
+        "capability amplification rejected: requested bridge authority is not a subset of session authority (oms-kernel::AuthorityAmplification)"
+    )]
     AuthorityAmplification,
 
     #[error("disallowed IDE bridge capability: `{0}` may never be delegated to an IDE client")]
@@ -255,8 +261,9 @@ impl AcpPermissionGate {
             "selected" => {
                 let Some(option_id) = outcome_obj.get("optionId").and_then(Value::as_str) else {
                     return ApprovalDecision::Denied {
-                        reason: "malformed IDE permission response: missing `optionId` (fail-closed)"
-                            .to_owned(),
+                        reason:
+                            "malformed IDE permission response: missing `optionId` (fail-closed)"
+                                .to_owned(),
                         hard_denial: false,
                         decided_at_unix_ms: now,
                     };
@@ -337,8 +344,11 @@ impl TrustedApprovalChannel for AcpPermissionGate {
         };
 
         // 2. Bounded timeout; missing/error/timeout ALL fail closed.
-        match tokio::time::timeout(self.policy.timeout, self.responder.request_permission(wire_req))
-            .await
+        match tokio::time::timeout(
+            self.policy.timeout,
+            self.responder.request_permission(wire_req),
+        )
+        .await
         {
             Ok(Ok(Some(raw_response))) => Ok(self.parse_ide_response(raw_response, &options, &req)),
             Ok(Ok(None)) => Ok(ApprovalDecision::Denied {
@@ -421,7 +431,8 @@ impl AcpClientBridge {
         transport: Arc<dyn AcpClientTransport>,
     ) -> Result<Self, AcpBridgeError> {
         // Hard boundary: IDE bridges NEVER hold secret_use or transitive delegate rights.
-        if requested_bridge.flags.secret_use || requested_bridge.secret_scope != ResourceScope::Empty
+        if requested_bridge.flags.secret_use
+            || requested_bridge.secret_scope != ResourceScope::Empty
         {
             return Err(AcpBridgeError::DisallowedBridgeCapability("secret_use"));
         }
