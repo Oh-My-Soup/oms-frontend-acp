@@ -3,15 +3,9 @@
 
 mod in_memory;
 mod line_io;
+mod turn;
 
-use std::{
-    collections::BTreeMap,
-    future::Future,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+use std::{collections::BTreeMap, future::Future, sync::Arc};
 
 use async_trait::async_trait;
 use oms_contracts::EngineEvent;
@@ -24,14 +18,17 @@ use tokio::{
 };
 
 pub use self::in_memory::InMemoryAcpBackend;
-use self::line_io::{Inbound, parse_request, read_message, send_json_line};
+use self::{
+    line_io::{Inbound, parse_request, read_message, send_json_line},
+    turn::{TurnState, run_turn},
+};
 use crate::protocol::{
     ACP_PROTOCOL_VERSION, AcpAgentCapabilities, AcpClientCapabilities, AcpError, AgentInfo,
     CancelParams, CancelResult, ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_INVALID_REQUEST,
     ERR_METHOD_NOT_FOUND, ForkSessionParams, ForkSessionResult, InitializeParams, InitializeResult,
-    JSONRPC_VERSION, JsonRpcError, JsonRpcId, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
-    LoadSessionParams, LoadSessionResult, MAX_ACP_LINE_BYTES, NewSessionParams, NewSessionResult,
-    PromptParams, PromptResult, SteeringParams, SteeringResult, map_engine_event_to_acp,
+    JSONRPC_VERSION, JsonRpcError, JsonRpcId, JsonRpcRequest, JsonRpcResponse, LoadSessionParams,
+    LoadSessionResult, MAX_ACP_LINE_BYTES, NewSessionParams, NewSessionResult, PromptParams,
+    PromptResult, SteeringParams, SteeringResult,
 };
 
 /// Canonicalize numeric session ID aliases (`sess-<n>`, `session:<n>`, `session-<n>`,
@@ -58,6 +55,8 @@ pub trait AcpSessionBackend: Send + Sync {
     async fn new_session(&self, params: NewSessionParams) -> Result<NewSessionResult, AcpError>;
     async fn load_session(&self, params: LoadSessionParams) -> Result<LoadSessionResult, AcpError>;
     async fn fork_session(&self, params: ForkSessionParams) -> Result<ForkSessionResult, AcpError>;
+    /// Run a turn. Events go to `event_tx` in order, the first one only after [`Self::cancel`] can
+    /// stop the turn.
     async fn prompt(
         &self,
         params: PromptParams,
@@ -127,8 +126,7 @@ impl<B: AcpSessionBackend> AcpServer<B> {
             Ok::<(), AcpError>(())
         });
 
-        // Whether the prompt in flight of a session has got its answer.
-        let mut active_prompts: BTreeMap<String, Arc<AtomicBool>> = BTreeMap::new();
+        let mut active_turns: BTreeMap<String, Arc<TurnState>> = BTreeMap::new();
         let mut tasks: Vec<JoinHandle<()>> = Vec::new();
         let mut read_err: Option<AcpError> = None;
 
@@ -176,14 +174,14 @@ impl<B: AcpSessionBackend> AcpServer<B> {
                 continue;
             }
 
-            active_prompts.retain(|_, is_answered| !is_answered.load(Ordering::Acquire));
+            active_turns.retain(|_, turn| !turn.has_ended());
             tasks.retain(|task| !task.is_finished());
 
             // Calls that can take long run in their own tasks, so that a slow or contended
             // `session/load` never keeps `session/cancel` or `_session/steering` waiting.
             let id = req.id.clone();
             let started = match req.method.as_str() {
-                "session/prompt" => self.start_prompt(req, &out_tx, &mut active_prompts),
+                "session/prompt" => self.start_prompt(req, &out_tx, &mut active_turns),
                 "session/load" => self.start_call(req, &out_tx, |backend, params| async move {
                     backend.load_session(params).await
                 }),
@@ -194,7 +192,7 @@ impl<B: AcpSessionBackend> AcpServer<B> {
                     backend.fork_session(params).await
                 }),
                 _ => {
-                    if let Some(resp) = self.dispatch(req).await {
+                    if let Some(resp) = self.dispatch(req, &active_turns).await {
                         send_json_line(&out_tx, &resp).await?;
                     }
                     continue;
@@ -245,7 +243,7 @@ impl<B: AcpSessionBackend> AcpServer<B> {
         &self,
         req: JsonRpcRequest,
         out_tx: &mpsc::Sender<String>,
-        active_prompts: &mut BTreeMap<String, Arc<AtomicBool>>,
+        active_turns: &mut BTreeMap<String, Arc<TurnState>>,
     ) -> Result<JoinHandle<()>, JsonRpcError>
     where
         B: 'static,
@@ -253,9 +251,9 @@ impl<B: AcpSessionBackend> AcpServer<B> {
         self.check_initialized()?;
         let params = parse_params::<PromptParams>(req.params)?;
         let canonical_sid = canonical_session_key(&params.session_id);
-        if active_prompts
+        if active_turns
             .get(&canonical_sid)
-            .is_some_and(|is_answered| !is_answered.load(Ordering::Acquire))
+            .is_some_and(|turn| !turn.has_ended())
         {
             return Err(JsonRpcError {
                 code: ERR_INVALID_REQUEST,
@@ -268,15 +266,35 @@ impl<B: AcpSessionBackend> AcpServer<B> {
         }
         let backend = Arc::clone(&self.backend);
         let out_tx = out_tx.clone();
-        let is_answered = Arc::new(AtomicBool::new(false));
-        active_prompts.insert(canonical_sid, Arc::clone(&is_answered));
+        let turn = Arc::new(TurnState::default());
+        active_turns.insert(canonical_sid, Arc::clone(&turn));
         Ok(tokio::spawn(async move {
-            let outcome = run_prompt_task(backend, params, out_tx.clone()).await;
+            let outcome = run_turn(backend, params, Arc::clone(&turn), out_tx.clone()).await;
             // The client can send its next prompt as soon as it has the answer, before this task
             // has ended.
-            is_answered.store(true, Ordering::Release);
+            turn.end();
             send_answer(&out_tx, req.id, outcome).await;
         }))
+    }
+
+    /// Cancel the turn of a session, also one that the backend is only about to start.
+    async fn cancel(
+        &self,
+        request: CancelParams,
+        active_turns: &BTreeMap<String, Arc<TurnState>>,
+    ) -> Result<CancelResult, AcpError> {
+        // Before the backend is asked, so that the turn cannot start unnoticed in between.
+        let early = active_turns
+            .get(&canonical_session_key(&request.session_id))
+            .filter(|turn| turn.keep_early_cancel(&request));
+        let mut result = self.backend.cancel(request).await;
+        if let Some(turn) = early {
+            match &mut result {
+                Ok(answer) if !answer.cancelled => answer.cancelled = true,
+                _ => turn.forget_early_cancel(),
+            }
+        }
+        result
     }
 
     /// Start `call` with the parameters of `req` in its own task.
@@ -309,7 +327,11 @@ impl<B: AcpSessionBackend> AcpServer<B> {
         }
     }
 
-    async fn dispatch(&mut self, req: JsonRpcRequest) -> Option<JsonRpcResponse> {
+    async fn dispatch(
+        &mut self,
+        req: JsonRpcRequest,
+        active_turns: &BTreeMap<String, Arc<TurnState>>,
+    ) -> Option<JsonRpcResponse> {
         let id = req.id.clone();
         let method = req.method.as_str();
 
@@ -332,8 +354,7 @@ impl<B: AcpSessionBackend> AcpServer<B> {
             },
             "session/cancel" => match parse_params::<CancelParams>(req.params) {
                 Ok(request) => self
-                    .backend
-                    .cancel(request)
+                    .cancel(request, active_turns)
                     .await
                     .and_then(to_json_value)
                     .map_err(|error| error.to_json_rpc_error()),
@@ -411,38 +432,6 @@ where
             data: None,
         }),
     }
-}
-
-async fn run_prompt_task<B: AcpSessionBackend + 'static>(
-    backend: Arc<B>,
-    params: PromptParams,
-    out_tx: mpsc::Sender<String>,
-) -> Result<Value, JsonRpcError> {
-    let session_id = params.session_id.clone();
-    let (tx, mut rx) = mpsc::channel::<EngineEvent>(64);
-
-    let forward_tx = out_tx.clone();
-    let sid_clone = session_id.clone();
-    let forwarder = tokio::spawn(async move {
-        while let Some(event) = rx.recv().await {
-            let update = map_engine_event_to_acp(&sid_clone, &event);
-            let notif_params = serde_json::to_value(&update).unwrap_or(Value::Null);
-            let notif = JsonRpcNotification::new("session/update", notif_params);
-            if send_json_line(&forward_tx, &notif).await.is_err() {
-                break;
-            }
-        }
-    });
-
-    let result = run_backend_call(async move { backend.prompt(params, tx).await }).await;
-    // Ensure all streamed `session/update` notifications enqueue before sending PromptResult!
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "the forwarder only relays updates; the prompt result is reported regardless"
-    )]
-    let _ = forwarder.await;
-
-    result
 }
 
 fn parse_params<T: DeserializeOwned>(params: Value) -> Result<T, JsonRpcError> {

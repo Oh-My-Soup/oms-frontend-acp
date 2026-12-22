@@ -1747,3 +1747,109 @@ async fn the_next_prompt_may_follow_the_answer_at_once() {
     drop(client_w);
     serving.await.unwrap().unwrap();
 }
+
+/// A backend whose turn can be cancelled only once it has started, which `may_start` allows.
+#[derive(Default)]
+struct LateStartBackend {
+    may_start: Arc<tokio::sync::Notify>,
+    turn: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
+}
+
+#[async_trait]
+impl AcpSessionBackend for LateStartBackend {
+    async fn new_session(&self, _params: NewSessionParams) -> Result<NewSessionResult, AcpError> {
+        Err(AcpError::SessionNotFound("new".to_owned()))
+    }
+
+    async fn load_session(&self, params: LoadSessionParams) -> Result<LoadSessionResult, AcpError> {
+        Err(AcpError::SessionNotFound(params.session_id))
+    }
+
+    async fn fork_session(&self, params: ForkSessionParams) -> Result<ForkSessionResult, AcpError> {
+        Err(AcpError::SessionNotFound(params.session_id))
+    }
+
+    async fn prompt(
+        &self,
+        _params: PromptParams,
+        event_tx: tokio::sync::mpsc::Sender<oms_contracts::EngineEvent>,
+    ) -> Result<PromptResult, AcpError> {
+        self.may_start.notified().await;
+        let (cancel, cancelled) = tokio::sync::oneshot::channel();
+        *self.turn.lock().unwrap() = Some(cancel);
+        let started = oms_contracts::EngineEvent::TurnStarted {
+            session_id: SessionId::new(1),
+            run_id: oms_contracts::RunId::new(1),
+            turn_id: oms_contracts::TurnId::new(1),
+        };
+        event_tx.send(started).await.unwrap();
+        tokio::select! {
+            result = cancelled => result.unwrap(),
+            () = event_tx.closed() => {}
+        }
+        Ok(PromptResult {
+            stop_reason: "cancelled".to_owned(),
+            run_id: 1,
+            turn_id: 1,
+        })
+    }
+
+    async fn steer(&self, params: SteeringParams) -> Result<SteeringResult, AcpError> {
+        Err(AcpError::SessionNotFound(params.session_id))
+    }
+
+    async fn cancel(&self, params: CancelParams) -> Result<CancelResult, AcpError> {
+        let turn = self.turn.lock().unwrap().take();
+        Ok(CancelResult {
+            cancelled: turn.is_some_and(|turn| turn.send(()).is_ok()),
+            session_id: params.session_id,
+        })
+    }
+}
+
+#[tokio::test]
+async fn a_cancel_request_that_overtakes_the_start_of_the_turn_is_not_lost() {
+    let backend = LateStartBackend::default();
+    let may_start = Arc::clone(&backend.may_start);
+    let (mut client_w, mut client_r, serving) = connect(backend).await;
+    let params = json!({ "sessionId": "sess-1", "text": "a mistake" });
+    send_rpc(
+        &mut client_w,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "session/prompt", "params": params }),
+    )
+    .await;
+    // The session has another name here, but it is the same one.
+    send_rpc(
+        &mut client_w,
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "session/cancel", "params": { "sessionId": "1" } }),
+    )
+    .await;
+    let answer = read_rpc(&mut client_r).await;
+    assert_eq!(answer["id"], json!(2));
+    assert_eq!(answer["result"]["cancelled"], json!(true), "{answer}");
+
+    may_start.notify_one();
+    let answer = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let message = read_rpc(&mut client_r).await;
+            if message.get("id").is_some() {
+                break message;
+            }
+        }
+    })
+    .await
+    .expect("the turn must end");
+    assert_eq!(answer["id"], json!(1));
+    assert_eq!(answer["result"]["stopReason"], json!("cancelled"));
+
+    // Now no turn is running, and there is nothing to keep.
+    send_rpc(
+        &mut client_w,
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "session/cancel", "params": { "sessionId": "1" } }),
+    )
+    .await;
+    let answer = read_rpc(&mut client_r).await;
+    assert_eq!(answer["result"]["cancelled"], json!(false), "{answer}");
+    drop(client_w);
+    serving.await.unwrap().unwrap();
+}
