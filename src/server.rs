@@ -30,8 +30,7 @@ use crate::protocol::{
 
 /// Canonicalize numeric session ID aliases (`sess-<n>`, `session:<n>`, `session-<n>`,
 /// or bare positive `<n>`) into a single key `sess-<n>` for per-session concurrency
-/// tracking (`H23`), so alias forms like `sess-1` and `1` can never bypass prompt
-/// serialization.
+/// tracking, so alias forms like `sess-1` and `1` can never bypass prompt serialization.
 pub fn canonical_session_key(raw: &str) -> String {
     let trimmed = raw.trim();
     let num_str = trimmed
@@ -180,182 +179,35 @@ impl<B: AcpSessionBackend> AcpServer<B> {
             active_prompts.retain(|_, handle| !handle.is_finished());
             background_tasks.retain(|handle| !handle.is_finished());
 
-            if req.method == "session/prompt" {
-                let id = req.id.clone();
-                if !self.initialized {
-                    if let Some(req_id) = id {
-                        let resp = JsonRpcResponse::err(
-                            req_id,
-                            AcpError::NotInitialized.to_json_rpc_error(),
-                        );
+            // Calls that can take long run in their own tasks, so that a slow or contended
+            // `session/load` never keeps `session/cancel` or `_session/steering` waiting.
+            let id = req.id.clone();
+            let started = match req.method.as_str() {
+                "session/prompt" => self.start_prompt(req, &out_tx, &mut active_prompts),
+                "session/load" => self
+                    .start_call(req, &out_tx, |backend, params| async move {
+                        backend.load_session(params).await
+                    })
+                    .map(|task| background_tasks.push(task)),
+                "session/new" => self
+                    .start_call(req, &out_tx, |backend, params| async move {
+                        backend.new_session(params).await
+                    })
+                    .map(|task| background_tasks.push(task)),
+                "session/fork" => self
+                    .start_call(req, &out_tx, |backend, params| async move {
+                        backend.fork_session(params).await
+                    })
+                    .map(|task| background_tasks.push(task)),
+                _ => {
+                    if let Some(resp) = self.dispatch(req).await {
                         send_json_line(&out_tx, &resp).await?;
                     }
                     continue;
                 }
-
-                let params = match parse_params::<PromptParams>(req.params) {
-                    Ok(parsed) => parsed,
-                    Err(err) => {
-                        if let Some(req_id) = id {
-                            let resp = JsonRpcResponse::err(req_id, err);
-                            send_json_line(&out_tx, &resp).await?;
-                        }
-                        continue;
-                    }
-                };
-
-                let canonical_sid = canonical_session_key(&params.session_id);
-                if active_prompts
-                    .get(&canonical_sid)
-                    .is_some_and(|handle| !handle.is_finished())
-                {
-                    if let Some(req_id) = id {
-                        let resp = JsonRpcResponse::err(
-                            req_id,
-                            JsonRpcError {
-                                code: ERR_INVALID_REQUEST,
-                                message: format!(
-                                    "a prompt turn is already in flight for session `{}`",
-                                    params.session_id
-                                ),
-                                data: None,
-                            },
-                        );
-                        send_json_line(&out_tx, &resp).await?;
-                    }
-                    continue;
-                }
-
-                let backend = Arc::clone(&self.backend);
-                let prompt_out_tx = out_tx.clone();
-                let handle = tokio::spawn(async move {
-                    let outcome = run_prompt_task(backend, params, prompt_out_tx.clone()).await;
-                    if let Some(req_id) = id {
-                        let resp = match outcome {
-                            Ok(val) => JsonRpcResponse::ok(req_id, val),
-                            Err(err) => JsonRpcResponse::err(req_id, err),
-                        };
-                        #[expect(
-                            clippy::let_underscore_must_use,
-                            reason = "the send fails only when the writer task has stopped, so no response can be delivered"
-                        )]
-                        let _ = send_json_line(&prompt_out_tx, &resp).await;
-                    }
-                });
-                active_prompts.insert(canonical_sid, handle);
-                continue;
-            }
-
-            // Spawn session lifecycle calls (`session/load`, `session/new`, `session/fork`)
-            // off the JSON-RPC reader loop so a slow or contended `session/load` can never
-            // head-of-line block `session/cancel` or `_session/steering` (`H24`).
-            if matches!(
-                req.method.as_str(),
-                "session/load" | "session/new" | "session/fork"
-            ) {
-                let id = req.id.clone();
-                if !self.initialized {
-                    if let Some(req_id) = id {
-                        let resp = JsonRpcResponse::err(
-                            req_id,
-                            AcpError::NotInitialized.to_json_rpc_error(),
-                        );
-                        send_json_line(&out_tx, &resp).await?;
-                    }
-                    continue;
-                }
-
-                let backend = Arc::clone(&self.backend);
-                let resp_tx = out_tx.clone();
-                #[expect(
-                    clippy::unreachable,
-                    reason = "the enclosing matches! admits only the three methods matched here"
-                )]
-                let handle = match req.method.as_str() {
-                    "session/load" => match parse_params::<LoadSessionParams>(req.params) {
-                        Ok(params) => tokio::spawn(async move {
-                            let outcome =
-                                run_backend_call(async move { backend.load_session(params).await })
-                                    .await;
-                            if let Some(req_id) = id {
-                                let resp = match outcome {
-                                    Ok(val) => JsonRpcResponse::ok(req_id, val),
-                                    Err(err) => JsonRpcResponse::err(req_id, err),
-                                };
-                                #[expect(
-                                    clippy::let_underscore_must_use,
-                                    reason = "the send fails only when the writer task has stopped, so no response can be delivered"
-                                )]
-                                let _ = send_json_line(&resp_tx, &resp).await;
-                            }
-                        }),
-                        Err(err) => {
-                            if let Some(req_id) = id {
-                                let resp = JsonRpcResponse::err(req_id, err);
-                                send_json_line(&out_tx, &resp).await?;
-                            }
-                            continue;
-                        }
-                    },
-                    "session/new" => match parse_params::<NewSessionParams>(req.params) {
-                        Ok(params) => tokio::spawn(async move {
-                            let outcome =
-                                run_backend_call(async move { backend.new_session(params).await })
-                                    .await;
-                            if let Some(req_id) = id {
-                                let resp = match outcome {
-                                    Ok(val) => JsonRpcResponse::ok(req_id, val),
-                                    Err(err) => JsonRpcResponse::err(req_id, err),
-                                };
-                                #[expect(
-                                    clippy::let_underscore_must_use,
-                                    reason = "the send fails only when the writer task has stopped, so no response can be delivered"
-                                )]
-                                let _ = send_json_line(&resp_tx, &resp).await;
-                            }
-                        }),
-                        Err(err) => {
-                            if let Some(req_id) = id {
-                                let resp = JsonRpcResponse::err(req_id, err);
-                                send_json_line(&out_tx, &resp).await?;
-                            }
-                            continue;
-                        }
-                    },
-                    "session/fork" => match parse_params::<ForkSessionParams>(req.params) {
-                        Ok(params) => tokio::spawn(async move {
-                            let outcome =
-                                run_backend_call(async move { backend.fork_session(params).await })
-                                    .await;
-                            if let Some(req_id) = id {
-                                let resp = match outcome {
-                                    Ok(val) => JsonRpcResponse::ok(req_id, val),
-                                    Err(err) => JsonRpcResponse::err(req_id, err),
-                                };
-                                #[expect(
-                                    clippy::let_underscore_must_use,
-                                    reason = "the send fails only when the writer task has stopped, so no response can be delivered"
-                                )]
-                                let _ = send_json_line(&resp_tx, &resp).await;
-                            }
-                        }),
-                        Err(err) => {
-                            if let Some(req_id) = id {
-                                let resp = JsonRpcResponse::err(req_id, err);
-                                send_json_line(&out_tx, &resp).await?;
-                            }
-                            continue;
-                        }
-                    },
-                    _ => unreachable!(),
-                };
-                background_tasks.push(handle);
-                continue;
-            }
-
-            let response = self.dispatch(req).await;
-            if let Some(resp) = response {
-                send_json_line(&out_tx, &resp).await?;
+            };
+            if let (Err(error), Some(req_id)) = (started, id) {
+                send_json_line(&out_tx, &JsonRpcResponse::err(req_id, error)).await?;
             }
         }
 
@@ -399,15 +251,80 @@ impl<B: AcpSessionBackend> AcpServer<B> {
         Ok(())
     }
 
+    /// Start the prompt of `req` in its own task, unless its session already has one.
+    fn start_prompt(
+        &self,
+        req: JsonRpcRequest,
+        out_tx: &mpsc::Sender<String>,
+        active_prompts: &mut BTreeMap<String, JoinHandle<()>>,
+    ) -> Result<(), JsonRpcError>
+    where
+        B: 'static,
+    {
+        self.check_initialized()?;
+        let params = parse_params::<PromptParams>(req.params)?;
+        let canonical_sid = canonical_session_key(&params.session_id);
+        if active_prompts
+            .get(&canonical_sid)
+            .is_some_and(|handle| !handle.is_finished())
+        {
+            return Err(JsonRpcError {
+                code: ERR_INVALID_REQUEST,
+                message: format!(
+                    "a prompt turn is already in flight for session `{}`",
+                    params.session_id
+                ),
+                data: None,
+            });
+        }
+        let backend = Arc::clone(&self.backend);
+        let out_tx = out_tx.clone();
+        let task = tokio::spawn(async move {
+            let outcome = run_prompt_task(backend, params, out_tx.clone()).await;
+            send_answer(&out_tx, req.id, outcome).await;
+        });
+        active_prompts.insert(canonical_sid, task);
+        Ok(())
+    }
+
+    /// Start `call` with the parameters of `req` in its own task.
+    fn start_call<P, T, F>(
+        &self,
+        req: JsonRpcRequest,
+        out_tx: &mpsc::Sender<String>,
+        call: impl FnOnce(Arc<B>, P) -> F,
+    ) -> Result<JoinHandle<()>, JsonRpcError>
+    where
+        B: 'static,
+        P: DeserializeOwned,
+        T: Serialize + Send + 'static,
+        F: Future<Output = Result<T, AcpError>> + Send + 'static,
+    {
+        self.check_initialized()?;
+        let running = call(Arc::clone(&self.backend), parse_params(req.params)?);
+        let out_tx = out_tx.clone();
+        Ok(tokio::spawn(async move {
+            send_answer(&out_tx, req.id, run_backend_call(running).await).await;
+        }))
+    }
+
+    /// Every method except `initialize` needs a completed `initialize`.
+    fn check_initialized(&self) -> Result<(), JsonRpcError> {
+        if self.initialized {
+            Ok(())
+        } else {
+            Err(AcpError::NotInitialized.to_json_rpc_error())
+        }
+    }
+
     async fn dispatch(&mut self, req: JsonRpcRequest) -> Option<JsonRpcResponse> {
         let id = req.id.clone();
         let method = req.method.as_str();
 
-        // Allow `initialize` before initialized; require `initialize` for all other methods.
-        if method != "initialize" && !self.initialized {
-            return id.map(|req_id| {
-                JsonRpcResponse::err(req_id, AcpError::NotInitialized.to_json_rpc_error())
-            });
+        if method != "initialize" {
+            if let Err(error) = self.check_initialized() {
+                return id.map(|req_id| JsonRpcResponse::err(req_id, error));
+            }
         }
 
         let outcome: Result<Value, JsonRpcError> = match method {
@@ -437,10 +354,7 @@ impl<B: AcpSessionBackend> AcpServer<B> {
             }),
         };
 
-        id.map(|req_id| match outcome {
-            Ok(val) => JsonRpcResponse::ok(req_id, val),
-            Err(err) => JsonRpcResponse::err(req_id, err),
-        })
+        id.map(|req_id| response(req_id, outcome))
     }
 
     fn handle_initialize(&mut self, params: Value) -> Result<Value, JsonRpcError> {
@@ -457,6 +371,28 @@ impl<B: AcpSessionBackend> AcpServer<B> {
             agent_capabilities: self.agent_capabilities.clone(),
         };
         to_json_value(result).map_err(|error| error.to_json_rpc_error())
+    }
+}
+
+fn response(id: JsonRpcId, outcome: Result<Value, JsonRpcError>) -> JsonRpcResponse {
+    match outcome {
+        Ok(result) => JsonRpcResponse::ok(id, result),
+        Err(error) => JsonRpcResponse::err(id, error),
+    }
+}
+
+/// Answer the request `id`. A notification has none and gets no answer.
+async fn send_answer(
+    out_tx: &mpsc::Sender<String>,
+    id: Option<JsonRpcId>,
+    outcome: Result<Value, JsonRpcError>,
+) {
+    if let Some(id) = id {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "the send fails only when the writer task has stopped, so no response can be delivered"
+        )]
+        let _ = send_json_line(out_tx, &response(id, outcome)).await;
     }
 }
 
