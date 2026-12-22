@@ -4,7 +4,14 @@
 mod in_memory;
 mod line_io;
 
-use std::{collections::BTreeMap, future::Future, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    future::Future,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use async_trait::async_trait;
 use oms_contracts::EngineEvent;
@@ -120,8 +127,9 @@ impl<B: AcpSessionBackend> AcpServer<B> {
             Ok::<(), AcpError>(())
         });
 
-        let mut active_prompts: BTreeMap<String, JoinHandle<()>> = BTreeMap::new();
-        let mut background_tasks: Vec<JoinHandle<()>> = Vec::new();
+        // Whether the prompt in flight of a session has got its answer.
+        let mut active_prompts: BTreeMap<String, Arc<AtomicBool>> = BTreeMap::new();
+        let mut tasks: Vec<JoinHandle<()>> = Vec::new();
         let mut read_err: Option<AcpError> = None;
 
         loop {
@@ -168,30 +176,23 @@ impl<B: AcpSessionBackend> AcpServer<B> {
                 continue;
             }
 
-            // Reap finished per-session prompt tasks and async session management tasks.
-            active_prompts.retain(|_, handle| !handle.is_finished());
-            background_tasks.retain(|handle| !handle.is_finished());
+            active_prompts.retain(|_, is_answered| !is_answered.load(Ordering::Acquire));
+            tasks.retain(|task| !task.is_finished());
 
             // Calls that can take long run in their own tasks, so that a slow or contended
             // `session/load` never keeps `session/cancel` or `_session/steering` waiting.
             let id = req.id.clone();
             let started = match req.method.as_str() {
                 "session/prompt" => self.start_prompt(req, &out_tx, &mut active_prompts),
-                "session/load" => self
-                    .start_call(req, &out_tx, |backend, params| async move {
-                        backend.load_session(params).await
-                    })
-                    .map(|task| background_tasks.push(task)),
-                "session/new" => self
-                    .start_call(req, &out_tx, |backend, params| async move {
-                        backend.new_session(params).await
-                    })
-                    .map(|task| background_tasks.push(task)),
-                "session/fork" => self
-                    .start_call(req, &out_tx, |backend, params| async move {
-                        backend.fork_session(params).await
-                    })
-                    .map(|task| background_tasks.push(task)),
+                "session/load" => self.start_call(req, &out_tx, |backend, params| async move {
+                    backend.load_session(params).await
+                }),
+                "session/new" => self.start_call(req, &out_tx, |backend, params| async move {
+                    backend.new_session(params).await
+                }),
+                "session/fork" => self.start_call(req, &out_tx, |backend, params| async move {
+                    backend.fork_session(params).await
+                }),
                 _ => {
                     if let Some(resp) = self.dispatch(req).await {
                         send_json_line(&out_tx, &resp).await?;
@@ -199,17 +200,19 @@ impl<B: AcpSessionBackend> AcpServer<B> {
                     continue;
                 }
             };
-            if let (Err(error), Some(req_id)) = (started, id) {
-                send_json_line(&out_tx, &JsonRpcResponse::err(req_id, error)).await?;
+            match started {
+                Ok(task) => tasks.push(task),
+                Err(error) => {
+                    if let Some(req_id) = id {
+                        send_json_line(&out_tx, &JsonRpcResponse::err(req_id, error)).await?;
+                    }
+                }
             }
         }
 
         if let Some(err) = read_err {
-            for (_, handle) in active_prompts {
-                handle.abort();
-            }
-            for handle in background_tasks {
-                handle.abort();
+            for task in tasks {
+                task.abort();
             }
             drop(out_tx);
             #[expect(
@@ -222,19 +225,12 @@ impl<B: AcpSessionBackend> AcpServer<B> {
 
         // Wait for all in-flight prompt turns and background session calls to finish and
         // enqueue their final responses before closing the serialized outbound writer channel.
-        for (_, handle) in active_prompts {
+        for task in tasks {
             #[expect(
                 clippy::let_underscore_must_use,
                 reason = "one failed task must not stop the remaining tasks from being joined"
             )]
-            let _ = handle.await;
-        }
-        for handle in background_tasks {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "one failed task must not stop the remaining tasks from being joined"
-            )]
-            let _ = handle.await;
+            let _ = task.await;
         }
         drop(out_tx);
         writer_task
@@ -249,8 +245,8 @@ impl<B: AcpSessionBackend> AcpServer<B> {
         &self,
         req: JsonRpcRequest,
         out_tx: &mpsc::Sender<String>,
-        active_prompts: &mut BTreeMap<String, JoinHandle<()>>,
-    ) -> Result<(), JsonRpcError>
+        active_prompts: &mut BTreeMap<String, Arc<AtomicBool>>,
+    ) -> Result<JoinHandle<()>, JsonRpcError>
     where
         B: 'static,
     {
@@ -259,7 +255,7 @@ impl<B: AcpSessionBackend> AcpServer<B> {
         let canonical_sid = canonical_session_key(&params.session_id);
         if active_prompts
             .get(&canonical_sid)
-            .is_some_and(|handle| !handle.is_finished())
+            .is_some_and(|is_answered| !is_answered.load(Ordering::Acquire))
         {
             return Err(JsonRpcError {
                 code: ERR_INVALID_REQUEST,
@@ -272,12 +268,15 @@ impl<B: AcpSessionBackend> AcpServer<B> {
         }
         let backend = Arc::clone(&self.backend);
         let out_tx = out_tx.clone();
-        let task = tokio::spawn(async move {
+        let is_answered = Arc::new(AtomicBool::new(false));
+        active_prompts.insert(canonical_sid, Arc::clone(&is_answered));
+        Ok(tokio::spawn(async move {
             let outcome = run_prompt_task(backend, params, out_tx.clone()).await;
+            // The client can send its next prompt as soon as it has the answer, before this task
+            // has ended.
+            is_answered.store(true, Ordering::Release);
             send_answer(&out_tx, req.id, outcome).await;
-        });
-        active_prompts.insert(canonical_sid, task);
-        Ok(())
+        }))
     }
 
     /// Start `call` with the parameters of `req` in its own task.

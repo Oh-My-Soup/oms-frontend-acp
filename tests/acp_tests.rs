@@ -1712,3 +1712,38 @@ async fn an_oversized_or_binary_message_is_refused_and_the_connection_goes_on() 
     drop(client_w);
     serving.await.unwrap().unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_next_prompt_may_follow_the_answer_at_once() {
+    let (mut client_w, mut client_r, serving) = connect(InMemoryAcpBackend::new()).await;
+    send_rpc(
+        &mut client_w,
+        json!({ "jsonrpc": "2.0", "id": "new", "method": "session/new", "params": {} }),
+    )
+    .await;
+    let created = read_rpc(&mut client_r).await;
+    let session_id = &created["result"]["sessionId"];
+    // The answer and the end of the turn are close together, so one attempt proves little.
+    for id in 0..500 {
+        send_rpc(
+            &mut client_w,
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "session/prompt",
+                "params": { "sessionId": session_id, "text": "next" }
+            }),
+        )
+        .await;
+        let answer = loop {
+            let message = read_rpc(&mut client_r).await;
+            if message.get("id").is_some() {
+                break message;
+            }
+        };
+        assert_eq!(answer["id"], json!(id));
+        assert!(answer["result"].is_object(), "{answer}");
+    }
+    drop(client_w);
+    serving.await.unwrap().unwrap();
+}
