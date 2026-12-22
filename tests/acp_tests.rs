@@ -653,7 +653,7 @@ async fn attenuated_client_bridge_enforces_kernel_non_amplification() {
 }
 
 // ============================================================================
-// Security Remediation Regression Tests (H15, H16)
+// Concurrent requests, empty scopes and mismatched approvals
 // ============================================================================
 
 struct BlockingCancelBackend {
@@ -731,7 +731,7 @@ impl AcpSessionBackend for BlockingCancelBackend {
 }
 
 #[tokio::test]
-async fn h15_concurrent_steering_and_cancel_unblock_in_flight_prompt() {
+async fn concurrent_steering_and_cancel_unblock_in_flight_prompt() {
     let prompt_started = Arc::new(tokio::sync::Notify::new());
     let cancel_signal = Arc::new(tokio::sync::Notify::new());
     let steered = Arc::new(tokio::sync::Mutex::new(Vec::new()));
@@ -825,7 +825,7 @@ async fn h15_concurrent_steering_and_cancel_unblock_in_flight_prompt() {
 }
 
 #[tokio::test]
-async fn h16_empty_resource_scope_fails_closed_and_mismatched_approval_id_is_rejected() {
+async fn empty_resource_scope_fails_closed_and_mismatched_approval_id_is_rejected() {
     // 1. `ResourceScope::Empty` as target_scope on a valid Single(42) bridge MUST fail closed!
     let transport: Arc<dyn AcpClientTransport> = Arc::new(DummyIdeTransport);
     let ide_caps = AcpClientCapabilities {
@@ -967,7 +967,7 @@ async fn h16_empty_resource_scope_fails_closed_and_mismatched_approval_id_is_rej
 }
 
 // ============================================================================
-// Astra 6.3 Remediation Regression Tests (H7, M7, H23, H24)
+// Event mapping, session aliases, slow loads and backend panics
 // ============================================================================
 
 struct FailingReasoningBackend;
@@ -1049,7 +1049,7 @@ impl AcpSessionBackend for FailingReasoningBackend {
 }
 
 #[tokio::test]
-async fn h7_m7_map_engine_event_reasoning_delta_and_turn_failed() {
+async fn map_engine_event_reasoning_delta_and_turn_failed() {
     let reasoning_ev = oms_contracts::EngineEvent::AssistantReasoningDelta {
         session_id: SessionId::new(1),
         run_id: oms_contracts::RunId::new(3),
@@ -1158,7 +1158,7 @@ async fn h7_m7_map_engine_event_reasoning_delta_and_turn_failed() {
 }
 
 #[tokio::test]
-async fn h23_canonical_session_id_aliases_cannot_bypass_prompt_serialization() {
+async fn canonical_session_id_aliases_cannot_bypass_prompt_serialization() {
     assert_eq!(canonical_session_key("sess-1"), "sess-1");
     assert_eq!(canonical_session_key("1"), "sess-1");
     assert_eq!(canonical_session_key("session:1"), "sess-1");
@@ -1282,7 +1282,7 @@ async fn h23_canonical_session_id_aliases_cannot_bypass_prompt_serialization() {
 }
 
 #[tokio::test]
-async fn h24_blocking_session_load_does_not_head_of_line_block_session_cancel() {
+async fn blocking_session_load_does_not_head_of_line_block_session_cancel() {
     // Backend where `prompt` holds `session_lock` until cancelled and `load_session`
     // also awaits `session_lock` (mirroring contention on a live session stack).
     struct ContendedLoadBackend {
@@ -1454,7 +1454,7 @@ async fn h24_blocking_session_load_does_not_head_of_line_block_session_cancel() 
 }
 
 #[tokio::test]
-async fn b3_backend_panic_answers_the_request_with_an_internal_error() {
+async fn backend_panic_answers_the_request_with_an_internal_error() {
     struct PanickingBackend;
 
     #[async_trait]
@@ -1558,7 +1558,7 @@ async fn b3_backend_panic_answers_the_request_with_an_internal_error() {
 }
 
 #[tokio::test]
-async fn r7_permission_request_carries_the_whole_multi_line_summary() {
+async fn permission_request_carries_the_whole_multi_line_summary() {
     struct RecordingResponder {
         seen: tokio::sync::Mutex<Option<AcpPermissionRequest>>,
     }
