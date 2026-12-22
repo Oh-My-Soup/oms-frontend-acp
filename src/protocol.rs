@@ -5,7 +5,7 @@ use oms_contracts::{
     ContentBlock, EffectLifecycleState, EngineEvent, HostUiRequest, ProviderFinishReason,
     ToolOutcome,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
 
@@ -86,6 +86,13 @@ impl AcpError {
 pub enum JsonRpcId {
     Number(i64),
     String(String),
+    /// In a response: the ID of the request could not be read.
+    Null,
+}
+
+/// Keeps `"id": null` apart from a missing `id`, which makes a message a notification.
+fn present_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<JsonRpcId>, D::Error> {
+    JsonRpcId::deserialize(deserializer).map(Some)
 }
 
 /// JSON-RPC 2.0 error object.
@@ -101,7 +108,12 @@ pub struct JsonRpcError {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JsonRpcRequest {
     pub jsonrpc: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// `None` for a notification.
+    #[serde(
+        default,
+        deserialize_with = "present_id",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub id: Option<JsonRpcId>,
     pub method: String,
     #[serde(default)]

@@ -17,15 +17,14 @@ use tokio::{
 };
 
 pub use self::in_memory::InMemoryAcpBackend;
-use self::line_io::{read_bounded_line, send_json_line};
+use self::line_io::{parse_request, read_bounded_line, send_json_line};
 use crate::protocol::{
     ACP_PROTOCOL_VERSION, AcpAgentCapabilities, AcpClientCapabilities, AcpError, AgentInfo,
     CancelParams, CancelResult, ERR_INTERNAL, ERR_INVALID_PARAMS, ERR_INVALID_REQUEST,
-    ERR_METHOD_NOT_FOUND, ERR_PARSE, ForkSessionParams, ForkSessionResult, InitializeParams,
-    InitializeResult, JSONRPC_VERSION, JsonRpcError, JsonRpcId, JsonRpcNotification,
-    JsonRpcRequest, JsonRpcResponse, LoadSessionParams, LoadSessionResult, MAX_ACP_LINE_BYTES,
-    NewSessionParams, NewSessionResult, PromptParams, PromptResult, SteeringParams, SteeringResult,
-    map_engine_event_to_acp,
+    ERR_METHOD_NOT_FOUND, ForkSessionParams, ForkSessionResult, InitializeParams, InitializeResult,
+    JSONRPC_VERSION, JsonRpcError, JsonRpcId, JsonRpcNotification, JsonRpcRequest, JsonRpcResponse,
+    LoadSessionParams, LoadSessionResult, MAX_ACP_LINE_BYTES, NewSessionParams, NewSessionResult,
+    PromptParams, PromptResult, SteeringParams, SteeringResult, map_engine_event_to_acp,
 };
 
 /// Canonicalize numeric session ID aliases (`sess-<n>`, `session:<n>`, `session-<n>`,
@@ -144,18 +143,12 @@ impl<B: AcpSessionBackend> AcpServer<B> {
                 continue;
             }
 
-            let req: JsonRpcRequest = match serde_json::from_str(trimmed) {
+            let req = match parse_request(trimmed) {
                 Ok(request) => request,
-                Err(error) => {
-                    let err_resp = JsonRpcResponse::err(
-                        JsonRpcId::Number(0),
-                        JsonRpcError {
-                            code: ERR_PARSE,
-                            message: format!("invalid JSON-RPC frame: {error}"),
-                            data: None,
-                        },
-                    );
-                    send_json_line(&out_tx, &err_resp).await?;
+                Err(answer) => {
+                    if let Some(answer) = answer {
+                        send_json_line(&out_tx, &answer).await?;
+                    }
                     continue;
                 }
             };

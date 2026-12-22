@@ -1,12 +1,16 @@
 //! Newline-delimited JSON-RPC framing with a size limit.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt},
     sync::mpsc,
 };
 
-use crate::protocol::AcpError;
+use crate::protocol::{
+    AcpError, ERR_INVALID_REQUEST, ERR_PARSE, JsonRpcError, JsonRpcId, JsonRpcRequest,
+    JsonRpcResponse,
+};
 
 pub(super) async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     reader: &mut R,
@@ -51,6 +55,51 @@ pub(super) async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     let n = text.len();
     out.push_str(&text);
     Ok(n)
+}
+
+/// Parse one message. The error is the answer to it, or `None` if it must not be answered.
+pub(super) fn parse_request(text: &str) -> Result<JsonRpcRequest, Option<Box<JsonRpcResponse>>> {
+    let invalid = match serde_json::from_str(text) {
+        Ok(request) => return Ok(request),
+        Err(error) => error,
+    };
+    let refusal = |id, code, message| {
+        Box::new(JsonRpcResponse::err(
+            id,
+            JsonRpcError {
+                code,
+                message,
+                data: None,
+            },
+        ))
+    };
+    let message: Value = serde_json::from_str(text).map_err(|error| {
+        refusal(
+            JsonRpcId::Null,
+            ERR_PARSE,
+            format!("invalid JSON-RPC frame: {error}"),
+        )
+    })?;
+    let has = |member| message.get(member).is_some();
+    if !has("method") && (has("result") || has("error")) {
+        // A response. This server sends no requests, and an answer with the same ID would look
+        // like the answer to a request of the client.
+        return Err(None);
+    }
+    let id = message
+        .get("id")
+        .and_then(|id| JsonRpcId::deserialize(id).ok())
+        .unwrap_or(JsonRpcId::Null);
+    let reason = if message.is_array() {
+        "batches are not supported".to_owned()
+    } else {
+        invalid.to_string()
+    };
+    Err(Some(refusal(
+        id,
+        ERR_INVALID_REQUEST,
+        format!("invalid JSON-RPC request: {reason}"),
+    )))
 }
 
 pub(super) async fn send_json_line<T: Serialize>(

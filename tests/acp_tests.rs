@@ -1598,3 +1598,90 @@ async fn permission_request_carries_the_whole_multi_line_summary() {
     let received: Value = serde_json::from_str(&wire).unwrap();
     assert_eq!(received["summary"], json!(summary));
 }
+
+/// Starts a server for `backend` and completes `initialize` with the ID `init`.
+async fn connect<B: AcpSessionBackend + 'static>(
+    backend: B,
+) -> (
+    tokio::io::DuplexStream,
+    BufReader<tokio::io::DuplexStream>,
+    tokio::task::JoinHandle<Result<(), AcpError>>,
+) {
+    let mut server = AcpServer::new(Arc::new(backend));
+    let (mut client_w, server_r) = tokio::io::duplex(64 * 1024);
+    let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+    let mut client_r = BufReader::new(client_r);
+    let serving =
+        tokio::spawn(async move { server.serve(BufReader::new(server_r), server_w).await });
+    send_rpc(
+        &mut client_w,
+        json!({ "jsonrpc": "2.0", "id": "init", "method": "initialize", "params": {} }),
+    )
+    .await;
+    assert_eq!(read_rpc(&mut client_r).await["id"], json!("init"));
+    (client_w, client_r, serving)
+}
+
+#[tokio::test]
+async fn a_message_that_is_no_request_never_answers_an_open_request() {
+    let (mut client_w, mut client_r, serving) = connect(InMemoryAcpBackend::new()).await;
+    let request = json!({ "jsonrpc": "2.0", "id": 0, "method": "session/cancel" });
+    for (message, id, code) in [
+        (
+            "{\"jsonrpc\":\"2.0\",\"id\":0,".to_owned(),
+            json!(null),
+            -32700,
+        ),
+        (json!([request, request]).to_string(), json!(null), -32600),
+        (json!([]).to_string(), json!(null), -32600),
+        (
+            json!({ "jsonrpc": "2.0", "id": 1.5, "method": "x" }).to_string(),
+            json!(null),
+            -32600,
+        ),
+        (
+            json!({ "jsonrpc": "2.0", "id": 7 }).to_string(),
+            json!(7),
+            -32600,
+        ),
+        (
+            json!({ "jsonrpc": "2.0", "id": null, "method": "x" }).to_string(),
+            json!(null),
+            -32601,
+        ),
+        (
+            json!({ "jsonrpc": "2.0", "id": "a", "method": "x" }).to_string(),
+            json!("a"),
+            -32601,
+        ),
+    ] {
+        client_w
+            .write_all(format!("{message}\n").as_bytes())
+            .await
+            .unwrap();
+        let answer = tokio::time::timeout(Duration::from_secs(5), read_rpc(&mut client_r))
+            .await
+            .unwrap_or_else(|_| panic!("no answer to {message}"));
+        assert_eq!(answer["id"], id, "{message}: {answer}");
+        assert!(answer.get("id").is_some(), "{message}: {answer}");
+        assert_eq!(answer["error"]["code"], json!(code), "{message}: {answer}");
+    }
+
+    // Neither a response nor a notification gets an answer.
+    for message in [
+        json!({ "jsonrpc": "2.0", "id": 0, "result": {} }),
+        json!({ "jsonrpc": "2.0", "id": 0, "error": { "code": 1, "message": "no" } }),
+        json!({ "jsonrpc": "2.0", "method": "x" }),
+    ] {
+        send_rpc(&mut client_w, message).await;
+    }
+    send_rpc(
+        &mut client_w,
+        json!({ "jsonrpc": "2.0", "id": "last", "method": "x" }),
+    )
+    .await;
+    assert_eq!(read_rpc(&mut client_r).await["id"], json!("last"));
+
+    drop(client_w);
+    serving.await.unwrap().unwrap();
+}
