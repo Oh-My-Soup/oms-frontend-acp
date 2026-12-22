@@ -1,10 +1,10 @@
-//! Newline-delimited JSON-RPC framing: reads, parses and queues single messages.
+//! Newline-delimited JSON-RPC framing: reads, parses, queues and writes single messages.
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::{
-    io::{AsyncBufRead, AsyncBufReadExt},
-    sync::mpsc,
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt},
+    sync::{mpsc, oneshot},
 };
 
 use crate::protocol::{
@@ -113,6 +113,38 @@ pub(super) fn parse_request(text: &str) -> Result<JsonRpcRequest, Option<Box<Jso
         ERR_INVALID_REQUEST,
         format!("invalid JSON-RPC request: {reason}"),
     )))
+}
+
+/// Write the messages of `queue` until all senders are gone. Once the sender of `client_gone` is
+/// dropped, the queue takes no new messages and only the waiting ones are written.
+pub(super) async fn write_messages<W: AsyncWrite + Unpin>(
+    mut writer: W,
+    mut queue: mpsc::Receiver<String>,
+    mut client_gone: oneshot::Receiver<()>,
+) -> Result<(), AcpError> {
+    let mut is_open = true;
+    loop {
+        let message = tokio::select! {
+            biased;
+            _ = &mut client_gone, if is_open => {
+                is_open = false;
+                queue.close();
+                continue;
+            }
+            message = queue.recv() => message,
+        };
+        let Some(message) = message else {
+            return Ok(());
+        };
+        writer
+            .write_all(message.as_bytes())
+            .await
+            .map_err(|error| AcpError::Io(error.to_string()))?;
+        writer
+            .flush()
+            .await
+            .map_err(|error| AcpError::Io(error.to_string()))?;
+    }
 }
 
 pub(super) async fn send_json_line<T: Serialize>(

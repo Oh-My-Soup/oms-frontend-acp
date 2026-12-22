@@ -93,7 +93,15 @@ async fn forward_events<B: AcpSessionBackend>(
     mut event_rx: mpsc::Receiver<EngineEvent>,
     out_tx: mpsc::Sender<String>,
 ) {
-    while let Some(event) = event_rx.recv().await {
+    loop {
+        // Returning closes the event channel, which tells the backend that the client is gone.
+        let event = tokio::select! {
+            () = out_tx.closed() => return,
+            event = event_rx.recv() => match event {
+                Some(event) => event,
+                None => return,
+            },
+        };
         if let Some(request) = state.note_event() {
             #[expect(
                 clippy::let_underscore_must_use,
@@ -105,7 +113,7 @@ async fn forward_events<B: AcpSessionBackend>(
         let params = serde_json::to_value(&update).unwrap_or(Value::Null);
         let notification = JsonRpcNotification::new("session/update", params);
         if send_json_line(&out_tx, &notification).await.is_err() {
-            break;
+            return;
         }
     }
 }

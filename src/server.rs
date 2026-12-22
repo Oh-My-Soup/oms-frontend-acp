@@ -12,14 +12,14 @@ use oms_contracts::EngineEvent;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use tokio::{
-    io::{AsyncBufRead, AsyncWrite, AsyncWriteExt},
-    sync::mpsc,
+    io::{AsyncBufRead, AsyncWrite},
+    sync::{mpsc, oneshot},
     task::{JoinHandle, JoinSet},
 };
 
 pub use self::in_memory::InMemoryAcpBackend;
 use self::{
-    line_io::{Inbound, parse_request, read_message, send_json_line},
+    line_io::{Inbound, parse_request, read_message, send_json_line, write_messages},
     turn::{TurnState, run_turn},
 };
 use crate::protocol::{
@@ -56,7 +56,7 @@ pub trait AcpSessionBackend: Send + Sync {
     async fn load_session(&self, params: LoadSessionParams) -> Result<LoadSessionResult, AcpError>;
     async fn fork_session(&self, params: ForkSessionParams) -> Result<ForkSessionResult, AcpError>;
     /// Run a turn. Events go to `event_tx` in order, the first one only after [`Self::cancel`] can
-    /// stop the turn.
+    /// stop the turn. If `event_tx` is closed, the client is gone and the turn should end.
     async fn prompt(
         &self,
         params: PromptParams,
@@ -104,45 +104,62 @@ impl<B: AcpSessionBackend> AcpServer<B> {
     /// Spawns `session/prompt` turns onto tracked per-session background tasks wired to a
     /// serialized outbound `mpsc` writer channel so incoming `session/cancel` and
     /// `_session/steering` frames are dispatched concurrently while a prompt is in flight.
-    pub async fn serve<R, W>(&mut self, mut reader: R, writer: W) -> Result<(), AcpError>
+    ///
+    /// At EOF the open requests are still answered. If reading or writing fails, the client is
+    /// gone: every running turn finds its event channel closed and has to end by itself, so that
+    /// it can record what its tools did.
+    pub async fn serve<R, W>(&mut self, reader: R, writer: W) -> Result<(), AcpError>
     where
         R: AsyncBufRead + Unpin + Send,
         W: AsyncWrite + Unpin + Send + 'static,
         B: 'static,
     {
-        let (out_tx, mut out_rx) = mpsc::channel::<String>(256);
-        let writer_task = tokio::spawn(async move {
-            let mut writer = writer;
-            while let Some(payload) = out_rx.recv().await {
-                writer
-                    .write_all(payload.as_bytes())
-                    .await
-                    .map_err(|error| AcpError::Io(error.to_string()))?;
-                writer
-                    .flush()
-                    .await
-                    .map_err(|error| AcpError::Io(error.to_string()))?;
-            }
-            Ok::<(), AcpError>(())
-        });
+        let (out_tx, out_rx) = mpsc::channel::<String>(256);
+        let (client_here, client_gone) = oneshot::channel();
+        let writer_task = tokio::spawn(write_messages(writer, out_rx, client_gone));
 
-        let mut active_turns: BTreeMap<String, Arc<TurnState>> = BTreeMap::new();
         let mut tasks: Vec<JoinHandle<()>> = Vec::new();
-        let mut read_err: Option<AcpError> = None;
+        let read = self.answer_requests(reader, &out_tx, &mut tasks).await;
+        if read.is_ok() {
+            tokio::select! {
+                () = out_tx.closed() => {}
+                () = join_all(tasks) => {}
+            }
+        }
+        drop(client_here);
+        drop(out_tx);
+        writer_task
+            .await
+            .map_err(|error| AcpError::Io(format!("ACP writer task panicked: {error}")))??;
+        read
+    }
 
+    /// Read and answer requests until the input ends or the writer has stopped. Calls that still
+    /// run then are in `tasks`.
+    async fn answer_requests<R>(
+        &mut self,
+        mut reader: R,
+        out_tx: &mpsc::Sender<String>,
+        tasks: &mut Vec<JoinHandle<()>>,
+    ) -> Result<(), AcpError>
+    where
+        R: AsyncBufRead + Unpin + Send,
+        B: 'static,
+    {
+        let mut active_turns: BTreeMap<String, Arc<TurnState>> = BTreeMap::new();
         loop {
-            let line = match read_message(&mut reader, MAX_ACP_LINE_BYTES).await {
-                Ok(Inbound::Message(line)) => line,
-                Ok(Inbound::Unreadable(error)) => {
+            let inbound = tokio::select! {
+                () = out_tx.closed() => return Ok(()),
+                inbound = read_message(&mut reader, MAX_ACP_LINE_BYTES) => inbound?,
+            };
+            let line = match inbound {
+                Inbound::Message(line) => line,
+                Inbound::Unreadable(error) => {
                     let answer = JsonRpcResponse::err(JsonRpcId::Null, error.to_json_rpc_error());
-                    send_json_line(&out_tx, &answer).await?;
+                    send_json_line(out_tx, &answer).await?;
                     continue;
                 }
-                Ok(Inbound::EndOfInput) => break,
-                Err(err) => {
-                    read_err = Some(err);
-                    break;
-                }
+                Inbound::EndOfInput => return Ok(()),
             };
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -153,7 +170,7 @@ impl<B: AcpSessionBackend> AcpServer<B> {
                 Ok(request) => request,
                 Err(answer) => {
                     if let Some(answer) = answer {
-                        send_json_line(&out_tx, &answer).await?;
+                        send_json_line(out_tx, &answer).await?;
                     }
                     continue;
                 }
@@ -169,7 +186,7 @@ impl<B: AcpSessionBackend> AcpServer<B> {
                             data: None,
                         },
                     );
-                    send_json_line(&out_tx, &err_resp).await?;
+                    send_json_line(out_tx, &err_resp).await?;
                 }
                 continue;
             }
@@ -181,19 +198,19 @@ impl<B: AcpSessionBackend> AcpServer<B> {
             // `session/load` never keeps `session/cancel` or `_session/steering` waiting.
             let id = req.id.clone();
             let started = match req.method.as_str() {
-                "session/prompt" => self.start_prompt(req, &out_tx, &mut active_turns),
-                "session/load" => self.start_call(req, &out_tx, |backend, params| async move {
+                "session/prompt" => self.start_prompt(req, out_tx, &mut active_turns),
+                "session/load" => self.start_call(req, out_tx, |backend, params| async move {
                     backend.load_session(params).await
                 }),
-                "session/new" => self.start_call(req, &out_tx, |backend, params| async move {
+                "session/new" => self.start_call(req, out_tx, |backend, params| async move {
                     backend.new_session(params).await
                 }),
-                "session/fork" => self.start_call(req, &out_tx, |backend, params| async move {
+                "session/fork" => self.start_call(req, out_tx, |backend, params| async move {
                     backend.fork_session(params).await
                 }),
                 _ => {
                     if let Some(resp) = self.dispatch(req, &active_turns).await {
-                        send_json_line(&out_tx, &resp).await?;
+                        send_json_line(out_tx, &resp).await?;
                     }
                     continue;
                 }
@@ -202,40 +219,11 @@ impl<B: AcpSessionBackend> AcpServer<B> {
                 Ok(task) => tasks.push(task),
                 Err(error) => {
                     if let Some(req_id) = id {
-                        send_json_line(&out_tx, &JsonRpcResponse::err(req_id, error)).await?;
+                        send_json_line(out_tx, &JsonRpcResponse::err(req_id, error)).await?;
                     }
                 }
             }
         }
-
-        if let Some(err) = read_err {
-            for task in tasks {
-                task.abort();
-            }
-            drop(out_tx);
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "the read error returned below is the one to report"
-            )]
-            let _ = writer_task.await;
-            return Err(err);
-        }
-
-        // Wait for all in-flight prompt turns and background session calls to finish and
-        // enqueue their final responses before closing the serialized outbound writer channel.
-        for task in tasks {
-            #[expect(
-                clippy::let_underscore_must_use,
-                reason = "one failed task must not stop the remaining tasks from being joined"
-            )]
-            let _ = task.await;
-        }
-        drop(out_tx);
-        writer_task
-            .await
-            .map_err(|error| AcpError::Io(format!("ACP writer task panicked: {error}")))??;
-
-        Ok(())
     }
 
     /// Start the prompt of `req` in its own task, unless its session already has one.
@@ -384,6 +372,16 @@ impl<B: AcpSessionBackend> AcpServer<B> {
             agent_capabilities: self.agent_capabilities.clone(),
         };
         to_json_value(result).map_err(|error| error.to_json_rpc_error())
+    }
+}
+
+async fn join_all(tasks: Vec<JoinHandle<()>>) {
+    for task in tasks {
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "one failed task must not stop the remaining tasks from being joined"
+        )]
+        let _ = task.await;
     }
 }
 

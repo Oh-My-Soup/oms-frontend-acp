@@ -1853,3 +1853,125 @@ async fn a_cancel_request_that_overtakes_the_start_of_the_turn_is_not_lost() {
     drop(client_w);
     serving.await.unwrap().unwrap();
 }
+
+/// Input that is one text and then fails.
+struct BrokenInput(&'static [u8]);
+
+impl tokio::io::AsyncRead for BrokenInput {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        _context: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        if self.0.is_empty() {
+            return std::task::Poll::Ready(Err(std::io::Error::other("input is gone")));
+        }
+        buf.put_slice(std::mem::take(&mut self.0));
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
+const OPEN_AND_PROMPT: &str = concat!(
+    r#"{"jsonrpc":"2.0","id":1,"method":"initialize"}"#,
+    "\n",
+    r#"{"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{"sessionId":"1","text":"x"}}"#,
+    "\n",
+);
+
+/// A backend whose turn has no events and says how it ended.
+struct SilentTurnBackend {
+    started: Arc<tokio::sync::Notify>,
+    client_gone: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl AcpSessionBackend for SilentTurnBackend {
+    async fn new_session(&self, _params: NewSessionParams) -> Result<NewSessionResult, AcpError> {
+        Err(AcpError::SessionNotFound("new".to_owned()))
+    }
+
+    async fn load_session(&self, params: LoadSessionParams) -> Result<LoadSessionResult, AcpError> {
+        Err(AcpError::SessionNotFound(params.session_id))
+    }
+
+    async fn fork_session(&self, params: ForkSessionParams) -> Result<ForkSessionResult, AcpError> {
+        Err(AcpError::SessionNotFound(params.session_id))
+    }
+
+    async fn prompt(
+        &self,
+        params: PromptParams,
+        event_tx: tokio::sync::mpsc::Sender<oms_contracts::EngineEvent>,
+    ) -> Result<PromptResult, AcpError> {
+        self.started.notify_one();
+        event_tx.closed().await;
+        self.client_gone.notify_one();
+        Err(AcpError::SessionNotFound(params.session_id))
+    }
+
+    async fn steer(&self, _params: SteeringParams) -> Result<SteeringResult, AcpError> {
+        panic!("steer secret-detail");
+    }
+
+    async fn cancel(&self, _params: CancelParams) -> Result<CancelResult, AcpError> {
+        panic!("cancel secret-detail");
+    }
+}
+
+fn silent_turn() -> (
+    SilentTurnBackend,
+    Arc<tokio::sync::Notify>,
+    Arc<tokio::sync::Notify>,
+) {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let client_gone = Arc::new(tokio::sync::Notify::new());
+    let backend = SilentTurnBackend {
+        started: Arc::clone(&started),
+        client_gone: Arc::clone(&client_gone),
+    };
+    (backend, started, client_gone)
+}
+
+#[tokio::test]
+async fn a_read_error_lets_the_running_turn_end_by_itself() {
+    let (backend, _started, client_gone) = silent_turn();
+    let mut server = AcpServer::new(Arc::new(backend));
+    let input = BufReader::new(BrokenInput(OPEN_AND_PROMPT.as_bytes()));
+    let error = server.serve(input, tokio::io::sink()).await.unwrap_err();
+    assert_eq!(error, AcpError::Io("input is gone".to_owned()));
+    tokio::time::timeout(Duration::from_secs(5), client_gone.notified())
+        .await
+        .expect("the turn must see that the client is gone");
+}
+
+#[tokio::test]
+async fn a_client_that_no_longer_reads_ends_the_server_and_the_turn() {
+    let (backend, started, client_gone) = silent_turn();
+    let mut server = AcpServer::new(Arc::new(backend));
+    let (mut client_w, server_r) = tokio::io::duplex(1024);
+    let (server_w, mut client_r) = tokio::io::duplex(1024);
+    let serving =
+        tokio::spawn(async move { server.serve(BufReader::new(server_r), server_w).await });
+    client_w
+        .write_all(OPEN_AND_PROMPT.as_bytes())
+        .await
+        .unwrap();
+    started.notified().await;
+    let mut answer = [0; 1];
+    tokio::io::AsyncReadExt::read_exact(&mut client_r, &mut answer)
+        .await
+        .unwrap();
+    drop(client_r);
+
+    // The answer to this cannot be written. The client keeps its end of the input open.
+    client_w.write_all(b"[]\n").await.unwrap();
+    let outcome = tokio::time::timeout(Duration::from_secs(5), serving)
+        .await
+        .expect("the server must end")
+        .unwrap();
+    let broken_pipe = std::io::Error::from(std::io::ErrorKind::BrokenPipe).to_string();
+    assert_eq!(outcome, Err(AcpError::Io(broken_pipe)));
+    tokio::time::timeout(Duration::from_secs(5), client_gone.notified())
+        .await
+        .expect("the turn must see that the client is gone");
+}
