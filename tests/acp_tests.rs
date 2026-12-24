@@ -1979,3 +1979,148 @@ async fn a_client_that_no_longer_reads_ends_the_server_and_the_turn() {
         .await
         .expect("the turn must see that the client is gone");
 }
+
+#[tokio::test]
+async fn session_new_accepts_omitted_or_null_params() {
+    struct RecordingNewSessionBackend {
+        seen_params: Arc<tokio::sync::Mutex<Vec<NewSessionParams>>>,
+        inner: InMemoryAcpBackend,
+    }
+
+    #[async_trait]
+    impl AcpSessionBackend for RecordingNewSessionBackend {
+        async fn new_session(
+            &self,
+            params: NewSessionParams,
+        ) -> Result<NewSessionResult, AcpError> {
+            self.seen_params.lock().await.push(params.clone());
+            self.inner.new_session(params).await
+        }
+
+        async fn load_session(
+            &self,
+            params: LoadSessionParams,
+        ) -> Result<LoadSessionResult, AcpError> {
+            self.inner.load_session(params).await
+        }
+
+        async fn fork_session(
+            &self,
+            params: ForkSessionParams,
+        ) -> Result<ForkSessionResult, AcpError> {
+            self.inner.fork_session(params).await
+        }
+
+        async fn prompt(
+            &self,
+            params: PromptParams,
+            event_tx: tokio::sync::mpsc::Sender<oms_contracts::EngineEvent>,
+        ) -> Result<PromptResult, AcpError> {
+            self.inner.prompt(params, event_tx).await
+        }
+
+        async fn steer(&self, params: SteeringParams) -> Result<SteeringResult, AcpError> {
+            self.inner.steer(params).await
+        }
+
+        async fn cancel(&self, params: CancelParams) -> Result<CancelResult, AcpError> {
+            self.inner.cancel(params).await
+        }
+    }
+
+    let seen_params = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let backend = RecordingNewSessionBackend {
+        seen_params: Arc::clone(&seen_params),
+        inner: InMemoryAcpBackend::new(),
+    };
+    let mut server = AcpServer::new(Arc::new(backend));
+    let (mut client_w, server_r) = tokio::io::duplex(64 * 1024);
+    let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+    let mut client_r = BufReader::new(client_r);
+    let serving =
+        tokio::spawn(async move { server.serve(BufReader::new(server_r), server_w).await });
+
+    // Pre-initialize `session/new` without params must still be rejected as not initialized.
+    send_rpc(
+        &mut client_w,
+        json!({ "jsonrpc": "2.0", "id": 0, "method": "session/new" }),
+    )
+    .await;
+    let pre_init = read_rpc(&mut client_r).await;
+    assert_eq!(
+        pre_init["error"]["code"],
+        json!(oms_frontend_acp::protocol::ERR_INVALID_REQUEST),
+        "{pre_init}"
+    );
+
+    // Initialize with null params succeeds.
+    send_rpc(
+        &mut client_w,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": null }),
+    )
+    .await;
+    let init_resp = read_rpc(&mut client_r).await;
+    assert_eq!(init_resp["id"], json!(1));
+    assert!(init_resp["result"].is_object(), "{init_resp}");
+
+    // 1. Omitted params (valid JSON-RPC 2.0 §4.1) creates a session with default params.
+    send_rpc(
+        &mut client_w,
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "session/new" }),
+    )
+    .await;
+    let omitted_resp = read_rpc(&mut client_r).await;
+    assert_eq!(omitted_resp["id"], json!(2));
+    assert_eq!(
+        omitted_resp["result"]["sessionId"],
+        json!("session:1"),
+        "{omitted_resp}"
+    );
+
+    // 2. Explicit null params also creates a session with default params.
+    send_rpc(
+        &mut client_w,
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "session/new", "params": null }),
+    )
+    .await;
+    let null_resp = read_rpc(&mut client_r).await;
+    assert_eq!(null_resp["id"], json!(3));
+    assert_eq!(
+        null_resp["result"]["sessionId"],
+        json!("session:2"),
+        "{null_resp}"
+    );
+
+    // 3. Non-null invalid params must still be rejected with ERR_INVALID_PARAMS.
+    for (req_id, bad_params) in [
+        (4, json!("invalid")),
+        (5, json!(42)),
+        (6, json!({ "cwd": 42 })),
+    ] {
+        send_rpc(
+            &mut client_w,
+            json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "session/new",
+                "params": bad_params
+            }),
+        )
+        .await;
+        let err_resp = read_rpc(&mut client_r).await;
+        assert_eq!(err_resp["id"], json!(req_id));
+        assert_eq!(
+            err_resp["error"]["code"],
+            json!(oms_frontend_acp::protocol::ERR_INVALID_PARAMS),
+            "{err_resp}"
+        );
+    }
+
+    assert_eq!(
+        *seen_params.lock().await,
+        vec![NewSessionParams::default(), NewSessionParams::default()]
+    );
+
+    drop(client_w);
+    serving.await.unwrap().unwrap();
+}
