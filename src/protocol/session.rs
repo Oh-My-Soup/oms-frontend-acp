@@ -792,11 +792,12 @@ pub struct AcpPromptUsage {
 
 impl AcpPromptUsage {
     /// Build per-prompt usage telemetry from [`oms_contracts::TokenUsage`] using saturating math.
+    ///
+    /// Across OMS providers and `oms-stats`, `TokenUsage::output_tokens` already includes
+    /// `reasoning_tokens` (and `input_tokens` includes `cached_input_tokens`), so `total_tokens`
+    /// is `input_tokens + output_tokens` without double-counting `reasoning_tokens`.
     pub fn from_token_usage(usage: TokenUsage, cost: Option<AcpCostTelemetry>) -> Self {
-        let total_tokens = usage
-            .input_tokens
-            .saturating_add(usage.output_tokens)
-            .saturating_add(usage.reasoning_tokens);
+        let total_tokens = usage.input_tokens.saturating_add(usage.output_tokens);
         Self {
             input_tokens: usage.input_tokens,
             output_tokens: usage.output_tokens,

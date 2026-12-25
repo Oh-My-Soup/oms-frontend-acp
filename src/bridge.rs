@@ -1,16 +1,13 @@
 //! Fail-closed [`AcpPermissionGate`] (`R16`), epoch-fenced [`AcpSessionApprovalMemory`],
 //! structured form [`AcpFormElicitor`], live wire wiring ([`AcpLiveWiring`], [`LiveAcpBackend`]),
-//! and attenuated [`AcpClientBridge`] (`§7.7`) enforcing `oms_kernel::delegate_capabilities` so
+//! and attenuated [`AcpClientBridge`] (`R13`) enforcing `oms_kernel::delegate_capabilities` so
 //! IDE-delegated FS/terminal operations strictly satisfy `G_bridge ⊆ G_session`.
 
 mod approval_memory;
 mod elicitation;
 mod wire;
 
-use std::{
-    sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use oms_contracts::{
@@ -18,15 +15,15 @@ use oms_contracts::{
     ExecutionContextScope, RelativeResourcePath, SessionId,
 };
 use oms_kernel::{CapFlags, CapabilitySet, KernelError, ResourceScope, delegate_capabilities};
-use oms_sdk::{SdkError, TrustedApprovalChannel};
+use oms_sdk::{Clock, SdkError, SystemClock, TrustedApprovalChannel};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
 pub use self::{
     approval_memory::{
-        AcpSessionApprovalMemory, MAX_REMEMBERED_ACP_APPROVALS, RememberedAcpApproval,
-        compute_acp_approval_fingerprint, is_request_allow_cacheable,
+        AcpSessionApprovalMemory, MAX_REMEMBERED_ACP_APPROVALS, MAX_REMEMBERED_ACP_BRANCHES,
+        RememberedAcpApproval, compute_acp_approval_fingerprint, is_request_allow_cacheable,
     },
     elicitation::{
         AcpElicitationOutcome, AcpElicitationProperty, AcpElicitationRequest, AcpElicitationSchema,
@@ -161,6 +158,7 @@ pub struct AcpPermissionGate {
     responder: Arc<dyn AcpPermissionResponder>,
     policy: AcpPermissionPolicy,
     approval_memory: Arc<AcpSessionApprovalMemory>,
+    clock: Arc<dyn Clock>,
 }
 
 impl AcpPermissionGate {
@@ -178,7 +176,14 @@ impl AcpPermissionGate {
             responder,
             policy,
             approval_memory,
+            clock: Arc::new(SystemClock),
         }
+    }
+
+    /// Override the [`Clock`] used for approval decision timestamps (`CS-20`).
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Access the underlying epoch-fenced [`AcpSessionApprovalMemory`].
@@ -264,7 +269,7 @@ impl AcpPermissionGate {
         offered: &[AcpPermissionOption],
         req: &ApprovalRequest,
     ) -> ApprovalDecision {
-        let now = now_unix_ms();
+        let now = self.clock.now_unix_ms();
 
         // Bind the IDE response strictly to the exact pending `approval_id` (`R16`).
         let camel_id = raw.get("approvalId").and_then(Value::as_str);
@@ -395,7 +400,7 @@ impl AcpPermissionGate {
 #[async_trait]
 impl TrustedApprovalChannel for AcpPermissionGate {
     async fn request_approval(&self, req: ApprovalRequest) -> Result<ApprovalDecision, SdkError> {
-        let now = now_unix_ms();
+        let now = self.clock.now_unix_ms();
 
         // 1. High-risk destructive operations fail closed before even contacting the IDE or cache.
         if let Some(reason) = self.is_high_risk_destructive(&req) {
@@ -444,24 +449,24 @@ impl TrustedApprovalChannel for AcpPermissionGate {
             Ok(Ok(None)) => Ok(ApprovalDecision::Denied {
                 reason: "missing IDE permission response (fail-closed)".to_owned(),
                 hard_denial: false,
-                decided_at_unix_ms: now_unix_ms(),
+                decided_at_unix_ms: self.clock.now_unix_ms(),
             }),
             Ok(Err(err)) => Ok(ApprovalDecision::Denied {
                 reason: format!("IDE permission transport failed (fail-closed): {err}"),
                 hard_denial: false,
-                decided_at_unix_ms: now_unix_ms(),
+                decided_at_unix_ms: self.clock.now_unix_ms(),
             }),
             Err(_) => Ok(ApprovalDecision::Denied {
                 reason: "IDE permission request timed out (fail-closed)".to_owned(),
                 hard_denial: false,
-                decided_at_unix_ms: now_unix_ms(),
+                decided_at_unix_ms: self.clock.now_unix_ms(),
             }),
         }
     }
 }
 
 // ============================================================================
-// Attenuated ACP Client Bridge (RFC-0001 §7.7, oms_kernel::delegate_capabilities)
+// Attenuated ACP Client Bridge (RFC-0001 R13, oms_kernel::delegate_capabilities)
 // ============================================================================
 
 /// Output returned by an IDE-delegated terminal invocation.
@@ -497,7 +502,7 @@ pub trait AcpClientTransport: Send + Sync {
 }
 
 /// Attenuated IDE client bridge strictly enforcing `G_bridge ⊆ G_session` via
-/// [`oms_kernel::delegate_capabilities`] (RFC-0001 §7.7).
+/// [`oms_kernel::delegate_capabilities`] (`RFC-0001 R13`).
 pub struct AcpClientBridge {
     session_id: String,
     effective_caps: CapabilitySet,
@@ -652,14 +657,4 @@ impl AcpClientBridge {
         }
         Ok(())
     }
-}
-
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "milliseconds since the Unix epoch fit in u64 for about 584 million years"
-)]
-fn now_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_millis() as u64)
 }

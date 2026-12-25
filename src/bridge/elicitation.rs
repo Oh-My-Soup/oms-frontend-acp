@@ -112,23 +112,37 @@ impl AcpElicitationSchema {
         properties: BTreeMap<String, AcpElicitationProperty>,
         required: Vec<String>,
     ) -> Result<Self, AcpBridgeError> {
-        if properties.is_empty() || properties.len() > MAX_ELICITATION_PROPERTIES {
+        let schema = Self {
+            kind: "object".to_owned(),
+            properties,
+            required,
+        };
+        schema.validate()?;
+        Ok(schema)
+    }
+
+    /// Validate root schema invariants fail-closed (`kind == "object"`, property count bounds,
+    /// and required-field membership in `properties`).
+    pub fn validate(&self) -> Result<(), AcpBridgeError> {
+        if self.kind != "object" {
+            return Err(AcpBridgeError::Transport(format!(
+                "elicitation schema type must be `object`, got `{}`",
+                self.kind
+            )));
+        }
+        if self.properties.is_empty() || self.properties.len() > MAX_ELICITATION_PROPERTIES {
             return Err(AcpBridgeError::Transport(format!(
                 "elicitation schema must declare 1..={MAX_ELICITATION_PROPERTIES} properties"
             )));
         }
-        for key in &required {
-            if !properties.contains_key(key) {
+        for key in &self.required {
+            if !self.properties.contains_key(key) {
                 return Err(AcpBridgeError::Transport(format!(
                     "elicitation required field `{key}` is not present in schema properties"
                 )));
             }
         }
-        Ok(Self {
-            kind: "object".to_owned(),
-            properties,
-            required,
-        })
+        Ok(())
     }
 }
 
@@ -158,6 +172,7 @@ impl AcpElicitationRequest {
                 "elicitation message length must be 1..={MAX_ELICITATION_MESSAGE_BYTES} bytes"
             )));
         }
+        requested_schema.validate()?;
         Ok(Self {
             mode: "form".to_owned(),
             session_id: session_id.into(),
@@ -191,13 +206,7 @@ impl AcpElicitationRequest {
                 "elicitation message exceeds bounds".to_owned(),
             ));
         }
-        if self.requested_schema.properties.is_empty()
-            || self.requested_schema.properties.len() > MAX_ELICITATION_PROPERTIES
-        {
-            return Err(AcpBridgeError::Transport(
-                "elicitation properties exceed bounds".to_owned(),
-            ));
-        }
+        self.requested_schema.validate()?;
         Ok(())
     }
 }
@@ -219,6 +228,9 @@ pub fn parse_elicitation_response(
     raw: &Value,
     schema: &AcpElicitationSchema,
 ) -> AcpElicitationOutcome {
+    if schema.validate().is_err() {
+        return AcpElicitationOutcome::Cancelled;
+    }
     let Some(action) = raw.get("action").and_then(Value::as_str) else {
         return AcpElicitationOutcome::Cancelled;
     };
@@ -229,13 +241,14 @@ pub fn parse_elicitation_response(
                 return AcpElicitationOutcome::Cancelled;
             };
             let mut filtered = BTreeMap::new();
-            for (key, prop) in &schema.properties {
-                if let Some(val) = content_obj.get(key) {
-                    if value_matches_property(val, prop) {
-                        filtered.insert(key.clone(), val.clone());
-                    } else {
-                        return AcpElicitationOutcome::Cancelled;
-                    }
+            for (key, val) in content_obj {
+                let Some(prop) = schema.properties.get(key) else {
+                    return AcpElicitationOutcome::Cancelled;
+                };
+                if value_matches_property(val, prop) {
+                    filtered.insert(key.clone(), val.clone());
+                } else {
+                    return AcpElicitationOutcome::Cancelled;
                 }
             }
             for req_key in &schema.required {
@@ -373,14 +386,15 @@ pub fn elicitation_to_host_ui_response(
             }
         }
         HostUiRequest::Notify { request_id, .. } => {
-            if matches!(outcome, AcpElicitationOutcome::Accepted(_)) {
-                HostUiResponse::Acknowledged {
-                    request_id: request_id.clone(),
+            if let AcpElicitationOutcome::Accepted(values) = outcome {
+                if values.get("acknowledged").and_then(Value::as_bool) == Some(true) {
+                    return HostUiResponse::Acknowledged {
+                        request_id: request_id.clone(),
+                    };
                 }
-            } else {
-                HostUiResponse::Dismissed {
-                    request_id: request_id.clone(),
-                }
+            }
+            HostUiResponse::Dismissed {
+                request_id: request_id.clone(),
             }
         }
     }

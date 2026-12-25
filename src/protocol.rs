@@ -358,6 +358,19 @@ pub struct AcpEmbeddedResource {
     pub mime_type: Option<String>,
 }
 
+impl AcpEmbeddedResource {
+    /// Returns `true` when this embedded resource carries an image `blob` (and no non-empty `text`
+    /// body) with an `image/*` MIME type.
+    pub fn is_image_blob(&self) -> bool {
+        self.text.as_deref().is_none_or(str::is_empty)
+            && self.blob.is_some()
+            && self
+                .mime_type
+                .as_deref()
+                .is_some_and(|mime| mime.trim().to_ascii_lowercase().starts_with("image/"))
+    }
+}
+
 /// Content item inside `session/prompt`.
 ///
 /// Accepts plain `text` blocks, `image` blocks (`data`/`uri` + `mimeType`), both the flat
@@ -421,6 +434,21 @@ pub struct PromptParams {
 }
 
 impl PromptParams {
+    /// Returns `true` when any block in `self.prompt` is an image block or an image-typed embedded
+    /// resource blob (matching [`AcpEmbeddedResource::is_image_blob`]).
+    pub fn has_image_blocks(&self) -> bool {
+        self.prompt.iter().any(|block| match block {
+            AcpPromptContent::Image { .. } => true,
+            AcpPromptContent::Resource {
+                resource: Some(embedded),
+                ..
+            } => embedded.is_image_blob(),
+            AcpPromptContent::Text { .. }
+            | AcpPromptContent::Resource { resource: None, .. }
+            | AcpPromptContent::ResourceLink { .. } => false,
+        })
+    }
+
     /// Extract combined user prompt text across structured content blocks and fallback `text`.
     pub fn combined_text(&self) -> String {
         let mut parts: Vec<String> = Vec::new();
@@ -436,11 +464,7 @@ impl PromptParams {
                     if let Some(embedded) = resource {
                         if let Some(body) = embedded.text.as_deref().filter(|val| !val.is_empty()) {
                             parts.push(body.to_owned());
-                        } else if embedded.blob.is_some()
-                            && embedded.mime_type.as_deref().is_some_and(|mime| {
-                                mime.trim().to_ascii_lowercase().starts_with("image/")
-                            })
-                        {
+                        } else if embedded.is_image_blob() {
                             // Image blobs are decoded via `decode_prompt_images` into `ContentBlock::ImageRef`.
                         } else if !embedded.uri.is_empty() {
                             parts.push(embedded.uri.clone());

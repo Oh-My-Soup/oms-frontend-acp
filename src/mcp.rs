@@ -9,7 +9,7 @@
 //! - Fail-closed rejection of unsupported transports (such as experimental `type: "acp"`) and
 //!   malformed or credential-bearing URLs.
 
-use std::{collections::BTreeSet, fmt};
+use std::{collections::BTreeSet, fmt, net::Ipv6Addr};
 
 use oms_kernel::{CapFlags, CapabilitySet, ResourceScope, delegate_capabilities};
 use serde::{Deserialize, Serialize};
@@ -32,25 +32,63 @@ pub const MAX_MCP_SERVER_NAME_LEN: usize = 128;
 /// Hard maximum byte length of an MCP command, argument, or URL (`CS-37`).
 pub const MAX_MCP_VALUE_LEN: usize = 4096;
 
-/// Dangerous process-injection environment variable names stripped from stdio MCP launches
-/// unless explicitly allow-listed.
+/// Dangerous process-injection and executable-hijacking environment variable names stripped from
+/// stdio MCP launches (`R13`, `CS-34`).
 const BLOCKED_STDIO_ENV_VARS: &[&str] = &[
-    "LD_PRELOAD",
-    "LD_LIBRARY_PATH",
-    "LD_AUDIT",
-    "DYLD_INSERT_LIBRARIES",
-    "DYLD_LIBRARY_PATH",
-    "DYLD_FRAMEWORK_PATH",
-    "NODE_OPTIONS",
-    "PYTHONPATH",
-    "PYTHONSTARTUP",
-    "RUBYOPT",
-    "PERL5OPT",
+    "PATH",
+    "PATHEXT",
+    "COMSPEC",
+    "IFS",
+    "ZDOTDIR",
+    "CDPATH",
     "BASH_ENV",
     "ENV",
+    "PROMPT_COMMAND",
+    "SHELLOPTS",
+    "PS4",
+    "NODE_OPTIONS",
+    "NODE_PATH",
+    "PYTHONPATH",
+    "PYTHONSTARTUP",
+    "PYTHONHOME",
+    "PYTHONUSERBASE",
+    "RUBYOPT",
+    "RUBYLIB",
+    "PERL5OPT",
+    "PERL5LIB",
+    "PERLLIB",
+    "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS",
+    "JDK_JAVA_OPTIONS",
     "RUSTFLAGS",
     "CARGO_ENCODED_RUSTFLAGS",
+    "GIT_SSH_COMMAND",
+    "GIT_SSH",
+    "GIT_EXEC_PATH",
+    "GIT_PROXY_COMMAND",
+    "GIT_EXTERNAL_DIFF",
+    "GIT_TEMPLATE_DIR",
+    "GCONV_PATH",
+    "LOCPATH",
+    "HOSTALIASES",
+    "RES_OPTIONS",
+    "SSLKEYLOGFILE",
+    "DOTNET_STARTUP_HOOKS",
+    "COR_PROFILER",
+    "CORECLR_PROFILER",
 ];
+
+/// Dangerous environment variable prefixes stripped from stdio MCP launches (matched
+/// case-insensitively on ASCII uppercase).
+const BLOCKED_STDIO_ENV_PREFIXES: &[&str] = &["LD_", "DYLD_", "BASH_FUNC_"];
+
+fn is_blocked_stdio_env_var(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    BLOCKED_STDIO_ENV_VARS.contains(&upper.as_str())
+        || BLOCKED_STDIO_ENV_PREFIXES
+            .iter()
+            .any(|prefix| upper.starts_with(prefix))
+}
 
 /// Single environment variable or HTTP header entry whose value is ALWAYS redacted in `Debug`
 /// (`CS-54`, `CS-56`, `R19`).
@@ -121,7 +159,12 @@ impl AcpMcpServerSpec {
                 "each mcpServers entry must be a JSON object".to_owned(),
             ));
         };
-        if let Some(kind) = obj.get("type").and_then(Value::as_str) {
+        if let Some(type_val) = obj.get("type") {
+            let Some(kind) = type_val.as_str() else {
+                return Err(AcpError::InvalidParams(
+                    "MCP server `type` must be a string (`stdio`, `http`, or `sse`)".to_owned(),
+                ));
+            };
             if !matches!(kind, "stdio" | "http" | "sse") {
                 return Err(AcpError::InvalidParams(format!(
                     "unsupported MCP server transport `{kind}`"
@@ -162,13 +205,13 @@ impl fmt::Debug for AcpMcpServerSpec {
             Self::Http { name, url, headers } => formatter
                 .debug_struct("AcpMcpServerSpec::Http")
                 .field("name", name)
-                .field("url", url)
+                .field("url", &redacted_url_for_debug(url))
                 .field("headers", headers)
                 .finish(),
             Self::Sse { name, url, headers } => formatter
                 .debug_struct("AcpMcpServerSpec::Sse")
                 .field("name", name)
-                .field("url", url)
+                .field("url", &redacted_url_for_debug(url))
                 .field("headers", headers)
                 .finish(),
         }
@@ -336,7 +379,7 @@ fn attenuate_single_server(
             for arg in &args {
                 validate_bounded_text("arg", arg)?;
             }
-            validate_name_values(&name, &env)?;
+            validate_env_entries(&name, &env)?;
 
             if !policy.transports.stdio {
                 return Ok(Err(RejectedMcpServer {
@@ -357,8 +400,7 @@ fn attenuate_single_server(
 
             let mut safe_env = Vec::with_capacity(env.len());
             for entry in env {
-                let upper = entry.name.to_ascii_uppercase();
-                if BLOCKED_STDIO_ENV_VARS.contains(&upper.as_str()) {
+                if is_blocked_stdio_env_var(&entry.name) {
                     stripped_env_vars.push(entry.name);
                 } else {
                     safe_env.push(entry);
@@ -387,7 +429,7 @@ fn attenuate_single_server(
             )
         }
         AcpMcpServerSpec::Http { name, url, headers } => {
-            validate_name_values(&name, &headers)?;
+            validate_header_entries(&name, &headers)?;
             if !policy.transports.http {
                 return Ok(Err(RejectedMcpServer {
                     name,
@@ -404,7 +446,7 @@ fn attenuate_single_server(
             (AcpMcpServerSpec::Http { name, url, headers }, flags)
         }
         AcpMcpServerSpec::Sse { name, url, headers } => {
-            validate_name_values(&name, &headers)?;
+            validate_header_entries(&name, &headers)?;
             if !policy.transports.sse {
                 return Ok(Err(RejectedMcpServer {
                     name,
@@ -421,6 +463,14 @@ fn attenuate_single_server(
             (AcpMcpServerSpec::Sse { name, url, headers }, flags)
         }
     };
+
+    // Fail closed when the session holds no resource scope (matching `AcpClientBridge`).
+    if matches!(session_authority.resource_scope, ResourceScope::Empty) {
+        return Ok(Err(RejectedMcpServer {
+            name: server_name,
+            reason: "session authority has empty resource scope (fail-closed)".to_owned(),
+        }));
+    }
 
     // Never delegate secret_use or transitive delegate to MCP servers; narrow scope strictly to session.
     let requested = CapabilitySet {
@@ -441,6 +491,10 @@ fn attenuate_single_server(
     debug_assert!(effective_capabilities.subset_of(session_authority));
     debug_assert!(!effective_capabilities.flags.secret_use);
     debug_assert!(!effective_capabilities.flags.delegate);
+    debug_assert!(!matches!(
+        effective_capabilities.resource_scope,
+        ResourceScope::Empty
+    ));
 
     Ok(Ok(AttenuatedMcpServer {
         spec: sanitized_spec,
@@ -478,44 +532,151 @@ fn validate_bounded_text(field: &str, value: &str) -> Result<(), AcpError> {
     Ok(())
 }
 
-fn validate_name_values(server_name: &str, entries: &[AcpNameValue]) -> Result<(), AcpError> {
+fn redacted_url_for_debug(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return "[REDACTED]".to_owned();
+    };
+    let (without_frag, had_frag) = match rest.split_once('#') {
+        Some((before, _)) => (before, true),
+        None => (rest, false),
+    };
+    let (without_query, had_query) = match without_frag.split_once('?') {
+        Some((before, _)) => (before, true),
+        None => (without_frag, false),
+    };
+    let path_split = without_query
+        .find(['/', '\\'])
+        .unwrap_or(without_query.len());
+    let authority = without_query.get(..path_split).unwrap_or("");
+    let path_suffix = without_query.get(path_split..).unwrap_or("");
+    let safe_authority = match authority.rsplit_once('@') {
+        Some((_, host_part)) => format!("[REDACTED]@{host_part}"),
+        None => authority.to_owned(),
+    };
+    if had_query || had_frag {
+        format!("{scheme}://{safe_authority}{path_suffix}?[REDACTED]")
+    } else {
+        format!("{scheme}://{safe_authority}{path_suffix}")
+    }
+}
+
+fn validate_env_entries(server_name: &str, entries: &[AcpNameValue]) -> Result<(), AcpError> {
     if entries.len() > MAX_MCP_ENTRIES_PER_SERVER {
         return Err(AcpError::InvalidParams(format!(
-            "MCP server `{server_name}` exceeds max env/header entries ({MAX_MCP_ENTRIES_PER_SERVER})"
+            "MCP server `{server_name}` exceeds max env entries ({MAX_MCP_ENTRIES_PER_SERVER})"
         )));
     }
     for entry in entries {
-        if entry.name.is_empty()
-            || entry.name.len() > 256
-            || entry
-                .name
-                .bytes()
-                .any(|byte| byte < 0x20 || byte == 0x7F || byte == b'=')
-        {
+        if !is_valid_env_name(&entry.name) {
             return Err(AcpError::InvalidParams(format!(
-                "invalid env/header name on MCP server `{server_name}`"
+                "invalid env var name on MCP server `{server_name}`"
             )));
         }
         if entry.value.len() > MAX_MCP_VALUE_LEN || entry.value.bytes().any(|byte| byte == 0) {
             return Err(AcpError::InvalidParams(format!(
-                "invalid env/header value length or NUL byte on MCP server `{server_name}`"
+                "invalid env value length or NUL byte on MCP server `{server_name}`"
             )));
         }
     }
     Ok(())
 }
 
-fn validate_mcp_url(url: &str, policy: &AcpMcpAttenuationPolicy) -> Result<(), String> {
-    if url.is_empty() || url.len() > MAX_MCP_VALUE_LEN {
-        return Err(format!("URL length must be 1..={MAX_MCP_VALUE_LEN}"));
+fn validate_header_entries(server_name: &str, entries: &[AcpNameValue]) -> Result<(), AcpError> {
+    if entries.len() > MAX_MCP_ENTRIES_PER_SERVER {
+        return Err(AcpError::InvalidParams(format!(
+            "MCP server `{server_name}` exceeds max header entries ({MAX_MCP_ENTRIES_PER_SERVER})"
+        )));
     }
-    if url.bytes().any(|byte| byte <= 0x20 || byte == 0x7F) {
-        return Err("URL must not contain whitespace or control characters".to_owned());
+    for entry in entries {
+        if !is_valid_http_header_name(&entry.name) {
+            return Err(AcpError::InvalidParams(format!(
+                "invalid HTTP header name on MCP server `{server_name}`"
+            )));
+        }
+        if entry.value.len() > MAX_MCP_VALUE_LEN
+            || entry
+                .value
+                .bytes()
+                .any(|byte| byte == 0 || byte == b'\r' || byte == b'\n' || byte == 0x7F)
+        {
+            return Err(AcpError::InvalidParams(format!(
+                "invalid HTTP header value on MCP server `{server_name}`"
+            )));
+        }
     }
-    let (scheme, rest) = url
-        .split_once("://")
-        .ok_or_else(|| "URL must include an explicit scheme".to_owned())?;
-    let authority = rest.split('/').next().unwrap_or("");
+    Ok(())
+}
+
+fn is_valid_env_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 256 {
+        return false;
+    }
+    let Some(first) = name.bytes().next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn is_valid_http_header_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > 256 {
+        return false;
+    }
+    name.bytes().all(is_http_header_token_byte)
+}
+
+const fn is_http_header_token_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+enum ParsedAuthority<'url> {
+    Ipv6(Ipv6Addr),
+    Host(&'url str),
+}
+
+impl ParsedAuthority<'_> {
+    fn is_loopback(&self) -> bool {
+        match self {
+            Self::Ipv6(addr) => addr.is_loopback(),
+            Self::Host(host) => host.eq_ignore_ascii_case("localhost") || *host == "127.0.0.1",
+        }
+    }
+}
+
+fn parse_valid_port(port_str: &str) -> Result<u16, String> {
+    if port_str.is_empty()
+        || port_str.starts_with('0')
+        || !port_str.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err("URL authority contains an invalid port".to_owned());
+    }
+    port_str
+        .parse::<u16>()
+        .ok()
+        .filter(|&port| port > 0)
+        .ok_or_else(|| "URL authority port must be in 1..=65535".to_owned())
+}
+
+fn parse_url_authority(authority: &str) -> Result<ParsedAuthority<'_>, String> {
     if authority.is_empty() {
         return Err("URL is missing a host authority".to_owned());
     }
@@ -523,11 +684,81 @@ fn validate_mcp_url(url: &str, policy: &AcpMcpAttenuationPolicy) -> Result<(), S
         return Err("URL must not embed inline credentials (`user:pass@host`)".to_owned());
     }
 
+    if let Some(after_open) = authority.strip_prefix('[') {
+        let (addr_str, after_close) = after_open
+            .split_once(']')
+            .ok_or_else(|| "URL IPv6 authority is missing closing `]`".to_owned())?;
+        let addr: Ipv6Addr = addr_str
+            .parse()
+            .map_err(|_| "URL authority contains an invalid IPv6 literal".to_owned())?;
+        if !after_close.is_empty() {
+            let port_str = after_close.strip_prefix(':').ok_or_else(|| {
+                "URL IPv6 authority has unexpected trailing characters".to_owned()
+            })?;
+            let _port = parse_valid_port(port_str)?;
+        }
+        return Ok(ParsedAuthority::Ipv6(addr));
+    }
+
+    if authority.contains(['[', ']']) {
+        return Err("URL authority contains stray brackets".to_owned());
+    }
+
+    let host = match authority.split_once(':') {
+        Some((host_part, port_str)) => {
+            if port_str.contains(':') {
+                return Err("URL authority contains multiple colons outside brackets".to_owned());
+            }
+            let _port = parse_valid_port(port_str)?;
+            host_part
+        }
+        None => authority,
+    };
+
+    if !is_valid_host_name(host) {
+        return Err("URL authority contains an invalid hostname".to_owned());
+    }
+    Ok(ParsedAuthority::Host(host))
+}
+
+fn is_valid_host_name(host: &str) -> bool {
+    if host.is_empty() || host.len() > 253 || host.starts_with('.') || host.ends_with('.') {
+        return false;
+    }
+    host.split('.').all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+    })
+}
+
+fn validate_mcp_url(url: &str, policy: &AcpMcpAttenuationPolicy) -> Result<(), String> {
+    if url.is_empty() || url.len() > MAX_MCP_VALUE_LEN {
+        return Err(format!("URL length must be 1..={MAX_MCP_VALUE_LEN}"));
+    }
+    if url
+        .bytes()
+        .any(|byte| byte <= 0x20 || byte == 0x7F || byte == b'\\')
+    {
+        return Err(
+            "URL must not contain whitespace, control characters, or backslashes".to_owned(),
+        );
+    }
+    let (scheme, rest) = url
+        .split_once("://")
+        .ok_or_else(|| "URL must include an explicit scheme".to_owned())?;
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = rest.get(..authority_end).unwrap_or("");
+    let parsed_authority = parse_url_authority(authority)?;
+
     let scheme_lower = scheme.to_ascii_lowercase();
     match scheme_lower.as_str() {
         "https" => {}
         "http" => {
-            if !policy.allow_loopback_http || !is_loopback_authority(authority) {
+            if !policy.allow_loopback_http || !parsed_authority.is_loopback() {
                 return Err(
                     "plaintext `http://` MCP servers are restricted to loopback origins".to_owned(),
                 );
@@ -552,15 +783,6 @@ fn validate_mcp_url(url: &str, policy: &AcpMcpAttenuationPolicy) -> Result<(), S
     Ok(())
 }
 
-fn is_loopback_authority(authority: &str) -> bool {
-    let host = if let Some(bracketed) = authority.strip_prefix('[') {
-        bracketed.split(']').next().unwrap_or("")
-    } else {
-        authority.split(':').next().unwrap_or("")
-    };
-    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -568,11 +790,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn debug_representation_redacts_env_and_header_secrets() {
-        let secret = "sk-super-secret-mcp-token-9999";
+    fn debug_representation_redacts_env_header_and_url_secrets() {
+        let secret = "sk-test-mcp-token-9999";
+        let query_secret = "sk-test-query-secret-1111";
+        let user_secret = "sk-test-userinfo-2222";
         let spec = AcpMcpServerSpec::Http {
             name: "docs".to_owned(),
-            url: "https://mcp.example.com/rpc".to_owned(),
+            url: format!("https://user:{user_secret}@mcp.example.com/rpc?token={query_secret}#sec"),
             headers: vec![AcpNameValue {
                 name: "Authorization".to_owned(),
                 value: format!("Bearer {secret}"),
@@ -580,6 +804,8 @@ mod tests {
         };
         let rendered = format!("{spec:?}");
         assert!(!rendered.contains(secret), "{rendered}");
+        assert!(!rendered.contains(query_secret), "{rendered}");
+        assert!(!rendered.contains(user_secret), "{rendered}");
         assert!(rendered.contains("[REDACTED]"), "{rendered}");
     }
 

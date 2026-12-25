@@ -16,7 +16,7 @@ use oms_contracts::{
     ApprovalDecision, ApprovalRequest, HostUiRequest, HostUiResponse, RelativeResourcePath,
 };
 use oms_kernel::CapabilitySet;
-use oms_sdk::{SdkError, TrustedApprovalChannel};
+use oms_sdk::{Clock, SdkError, SystemClock, TrustedApprovalChannel};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
@@ -32,6 +32,7 @@ use super::{
 };
 use crate::{
     commands::AcpSlashCommandOutcome,
+    images::DecodedPromptImage,
     protocol::{
         AcpAuthMethod, AcpAvailableCommand, AcpClientProfile, AcpError, AcpPromptUsage,
         AcpSessionStateSnapshot, AuthenticateParams, AuthenticateResult, CancelParams,
@@ -468,7 +469,7 @@ impl AcpLiveWiring {
             Err(error) => Ok(ApprovalDecision::Denied {
                 reason: format!("ACP permission gate unavailable (fail-closed): {error}"),
                 hard_denial: false,
-                decided_at_unix_ms: super::now_unix_ms(),
+                decided_at_unix_ms: SystemClock.now_unix_ms(),
             }),
         }
     }
@@ -614,6 +615,17 @@ impl<B: AcpSessionBackend + 'static> AcpSessionBackend for LiveAcpBackend<B> {
         event_tx: mpsc::Sender<oms_contracts::EngineEvent>,
     ) -> Result<PromptResult, AcpError> {
         self.inner.prompt(params, event_tx).await
+    }
+
+    async fn prompt_with_images(
+        &self,
+        params: PromptParams,
+        decoded_images: Vec<DecodedPromptImage>,
+        event_tx: mpsc::Sender<oms_contracts::EngineEvent>,
+    ) -> Result<PromptResult, AcpError> {
+        self.inner
+            .prompt_with_images(params, decoded_images, event_tx)
+            .await
     }
 
     async fn take_prompt_usage(

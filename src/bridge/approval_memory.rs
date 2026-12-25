@@ -24,6 +24,9 @@ use serde_json::json;
 /// Hard maximum remembered approval entries stored per `(session_id, branch_id)` (`CS-37`).
 pub const MAX_REMEMBERED_ACP_APPROVALS: usize = 512;
 
+/// Hard maximum distinct `(session_id, branch_id)` scopes tracked concurrently (`CS-37`).
+pub const MAX_REMEMBERED_ACP_BRANCHES: usize = 256;
+
 type SessionBranchKey = (SessionId, BranchId);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +34,73 @@ struct EpochStamp {
     lease: LeaseEpoch,
     policy: PolicyEpoch,
     capability: CapabilityEpoch,
+}
+
+impl EpochStamp {
+    fn is_older_than(self, live: Self) -> bool {
+        self.lease < live.lease || self.policy < live.policy || self.capability < live.capability
+    }
+
+    fn is_newer_than(self, live: Self) -> bool {
+        self.lease > live.lease || self.policy > live.policy || self.capability > live.capability
+    }
+}
+
+#[derive(Debug, Default)]
+struct BranchApprovals {
+    last_seq: u64,
+    entries: BTreeMap<String, RememberedEntry>,
+}
+
+impl BranchApprovals {
+    fn has_live_denial(&self) -> bool {
+        self.entries
+            .values()
+            .any(|entry| matches!(entry.decision, RememberedAcpApproval::Denied))
+    }
+}
+
+#[derive(Debug, Default)]
+struct ApprovalMemoryState {
+    seq: u64,
+    branches: BTreeMap<SessionBranchKey, BranchApprovals>,
+}
+
+impl ApprovalMemoryState {
+    fn next_seq(&mut self) -> u64 {
+        self.seq = self.seq.saturating_add(1);
+        self.seq
+    }
+
+    fn evict_branch_for_capacity(&mut self, allow_evicting_denials: bool) -> bool {
+        self.branches.retain(|_, bucket| !bucket.entries.is_empty());
+        if self.branches.len() < MAX_REMEMBERED_ACP_BRANCHES {
+            return true;
+        }
+        let allow_only_lru = self
+            .branches
+            .iter()
+            .filter(|(_, bucket)| !bucket.has_live_denial())
+            .min_by_key(|(_, bucket)| bucket.last_seq)
+            .map(|(key, _)| *key);
+        if let Some(victim) = allow_only_lru {
+            self.branches.remove(&victim);
+            return true;
+        }
+        if !allow_evicting_denials {
+            return false;
+        }
+        let oldest = self
+            .branches
+            .iter()
+            .min_by_key(|(_, bucket)| bucket.last_seq)
+            .map(|(key, _)| *key);
+        if let Some(victim) = oldest {
+            self.branches.remove(&victim);
+            return true;
+        }
+        false
+    }
 }
 
 /// Decision remembered in [`AcpSessionApprovalMemory`].
@@ -104,21 +174,22 @@ pub fn compute_acp_approval_fingerprint(req: &ApprovalRequest) -> String {
 /// [`crate::bridge::AcpPermissionGate`].
 #[derive(Debug, Default)]
 pub struct AcpSessionApprovalMemory {
-    entries: Mutex<BTreeMap<SessionBranchKey, BTreeMap<String, RememberedEntry>>>,
+    state: Mutex<ApprovalMemoryState>,
 }
 
 impl AcpSessionApprovalMemory {
     /// Construct an empty approval memory store.
     pub const fn new() -> Self {
         Self {
-            entries: Mutex::new(BTreeMap::new()),
+            state: Mutex::new(ApprovalMemoryState {
+                seq: 0,
+                branches: BTreeMap::new(),
+            }),
         }
     }
 
-    fn lock(
-        &self,
-    ) -> MutexGuard<'_, BTreeMap<SessionBranchKey, BTreeMap<String, RememberedEntry>>> {
-        self.entries.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, ApprovalMemoryState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Look up a remembered approval or hard denial for `req` under its exact live
@@ -132,7 +203,7 @@ impl AcpSessionApprovalMemory {
             capability: req.binding.capability_epoch,
         };
         let guard = self.lock();
-        let entry = guard.get(&key)?.get(&fingerprint)?;
+        let entry = guard.branches.get(&key)?.entries.get(&fingerprint)?;
         if entry.stamp != live {
             return None;
         }
@@ -152,7 +223,8 @@ impl AcpSessionApprovalMemory {
 
     /// Remember an `allow_always` decision for `req` and `scope` if eligible and within bounds.
     ///
-    /// Never overwrites an existing live hard denial for the same fingerprint and epochs.
+    /// Prunes stale-epoch entries before checking per-branch capacity, enforces
+    /// [`MAX_REMEMBERED_ACP_BRANCHES`], and never overwrites an existing live hard denial.
     pub fn remember_allow(&self, req: &ApprovalRequest, scope: ExecutionContextScope) -> bool {
         if !is_request_allow_cacheable(req) {
             return false;
@@ -166,16 +238,36 @@ impl AcpSessionApprovalMemory {
         };
 
         let mut guard = self.lock();
-        let per_branch = guard.entry(key).or_default();
-        if let Some(existing) = per_branch.get(&fingerprint) {
+        if !guard.branches.contains_key(&key) && !guard.evict_branch_for_capacity(false) {
+            return false;
+        }
+        let seq = guard.next_seq();
+        let bucket = guard.branches.entry(key).or_default();
+        if bucket
+            .entries
+            .values()
+            .any(|existing| existing.stamp.is_newer_than(stamp))
+        {
+            if bucket.entries.is_empty() {
+                guard.branches.remove(&key);
+            }
+            return false;
+        }
+        bucket
+            .entries
+            .retain(|_, existing| !existing.stamp.is_older_than(stamp));
+
+        if let Some(existing) = bucket.entries.get(&fingerprint) {
             if existing.stamp == stamp && matches!(existing.decision, RememberedAcpApproval::Denied)
             {
                 return false;
             }
-        } else if per_branch.len() >= MAX_REMEMBERED_ACP_APPROVALS {
+        } else if bucket.entries.len() >= MAX_REMEMBERED_ACP_APPROVALS {
             return false;
         }
-        per_branch.insert(
+
+        bucket.last_seq = seq;
+        bucket.entries.insert(
             fingerprint,
             RememberedEntry {
                 stamp,
@@ -185,8 +277,10 @@ impl AcpSessionApprovalMemory {
         true
     }
 
-    /// Remember a `reject_always` hard denial for `req`. Always overwrites any prior allow entry
-    /// for the same fingerprint so denials strictly dominate (`R16`).
+    /// Remember a `reject_always` hard denial for `req`.
+    ///
+    /// Prunes stale-epoch entries first, evicts a live `Allowed` entry if the branch is full so
+    /// hard denials strictly dominate allows (`R16`), and enforces [`MAX_REMEMBERED_ACP_BRANCHES`].
     pub fn remember_deny(&self, req: &ApprovalRequest) -> bool {
         let key = (req.binding.session_id, req.binding.branch_id);
         let fingerprint = compute_acp_approval_fingerprint(req);
@@ -197,13 +291,44 @@ impl AcpSessionApprovalMemory {
         };
 
         let mut guard = self.lock();
-        let per_branch = guard.entry(key).or_default();
-        if !per_branch.contains_key(&fingerprint)
-            && per_branch.len() >= MAX_REMEMBERED_ACP_APPROVALS
-        {
+        if !guard.branches.contains_key(&key) && !guard.evict_branch_for_capacity(true) {
             return false;
         }
-        per_branch.insert(
+        let seq = guard.next_seq();
+        let bucket = guard.branches.entry(key).or_default();
+        if bucket
+            .entries
+            .values()
+            .any(|existing| existing.stamp.is_newer_than(stamp))
+        {
+            if bucket.entries.is_empty() {
+                guard.branches.remove(&key);
+            }
+            return false;
+        }
+        bucket
+            .entries
+            .retain(|_, existing| !existing.stamp.is_older_than(stamp));
+
+        if !bucket.entries.contains_key(&fingerprint)
+            && bucket.entries.len() >= MAX_REMEMBERED_ACP_APPROVALS
+        {
+            let allow_victim = bucket
+                .entries
+                .iter()
+                .find(|(_, existing)| {
+                    matches!(existing.decision, RememberedAcpApproval::Allowed { .. })
+                })
+                .map(|(fp, _)| fp.clone());
+            if let Some(victim) = allow_victim {
+                bucket.entries.remove(&victim);
+            } else {
+                return false;
+            }
+        }
+
+        bucket.last_seq = seq;
+        bucket.entries.insert(
             fingerprint,
             RememberedEntry {
                 stamp,
@@ -213,32 +338,40 @@ impl AcpSessionApprovalMemory {
         true
     }
 
+    /// Count distinct `(session_id, branch_id)` scopes currently tracked in memory.
+    pub fn branch_count(&self) -> usize {
+        self.lock().branches.len()
+    }
+
     /// Count remembered entries for `(session_id, branch_id)`.
     pub fn count_for_branch(&self, session_id: SessionId, branch_id: BranchId) -> usize {
         self.lock()
+            .branches
             .get(&(session_id, branch_id))
-            .map_or(0, BTreeMap::len)
+            .map_or(0, |bucket| bucket.entries.len())
     }
 
     /// Forget every remembered entry for `(session_id, branch_id)`, returning the cleared count.
     pub fn forget_branch(&self, session_id: SessionId, branch_id: BranchId) -> usize {
         self.lock()
+            .branches
             .remove(&(session_id, branch_id))
-            .map_or(0, |entries| entries.len())
+            .map_or(0, |bucket| bucket.entries.len())
     }
 
     /// Forget every remembered entry across all branches of `session_id`, returning cleared count.
     pub fn forget_session(&self, session_id: SessionId) -> usize {
         let mut guard = self.lock();
         let keys: Vec<SessionBranchKey> = guard
+            .branches
             .keys()
             .copied()
             .filter(|(sid, _)| *sid == session_id)
             .collect();
         let mut cleared = 0usize;
         for key in keys {
-            if let Some(removed) = guard.remove(&key) {
-                cleared = cleared.saturating_add(removed.len());
+            if let Some(removed) = guard.branches.remove(&key) {
+                cleared = cleared.saturating_add(removed.entries.len());
             }
         }
         cleared
@@ -247,10 +380,10 @@ impl AcpSessionApprovalMemory {
     /// Forget every remembered entry across all sessions, returning cleared count.
     pub fn clear_all(&self) -> usize {
         let mut guard = self.lock();
-        let total = guard
-            .values()
-            .fold(0usize, |acc, map| acc.saturating_add(map.len()));
-        guard.clear();
+        let total = guard.branches.values().fold(0usize, |acc, bucket| {
+            acc.saturating_add(bucket.entries.len())
+        });
+        guard.branches.clear();
         total
     }
 }

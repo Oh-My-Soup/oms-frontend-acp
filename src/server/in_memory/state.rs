@@ -1,9 +1,6 @@
 //! Internal state structures and pure helpers for [`super::InMemoryAcpBackend`].
 
-use std::{
-    collections::BTreeMap,
-    time::{SystemTime, UNIX_EPOCH},
-};
+use std::collections::BTreeMap;
 
 use oms_contracts::{
     BranchId, EffortPolicy, LeaseEpoch, LogicalCallId, ResourceHandleId, RunId, SessionId, TurnId,
@@ -98,6 +95,7 @@ impl BackendState {
         target_key: &str,
         workspace_handle: Option<ResourceHandleId>,
         cwd: Option<String>,
+        updated_at_unix_ms: u64,
     ) -> Result<&'state mut SessionRecord, AcpError> {
         if !self.sessions.contains_key(target_key) {
             let sid = parse_session_number(target_key).map_or(self.next_session_id, SessionId::new);
@@ -126,7 +124,7 @@ impl BackendState {
                 mcp_report: AcpMcpAttenuationReport::default(),
                 cumulative_usage: AcpPromptUsage::default(),
                 pending_usage: BTreeMap::new(),
-                updated_at_unix_ms: now_unix_ms(),
+                updated_at_unix_ms,
             };
             self.sessions.insert(target_key.to_owned(), rec);
         }
@@ -170,14 +168,4 @@ fn parse_session_number(raw: &str) -> Option<u64> {
         return None;
     }
     stripped.parse::<u64>().ok().filter(|&val| val > 0)
-}
-
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "milliseconds since the Unix epoch fit in u64 for about 584 million years"
-)]
-pub(super) fn now_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_millis() as u64)
 }

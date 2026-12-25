@@ -2,11 +2,15 @@
 //! `blob:sha256:` references, and optionally confined workspace URIs) into canonical
 //! [`oms_contracts::ContentBlock::ImageRef`] entries (`CS-34`, `CS-37`, `R13`).
 
-use std::path::{Component, Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
-use oms_contracts::{BlobRef, ContentBlock, ContentDigest, RelativeResourcePath};
+use oms_contracts::{BlobRef, ContentBlock, ContentDigest};
+use oms_platform_fs_safe::{ConfinedRoot, WorkspaceBoundary, check_path_text, slash_text};
 
-use crate::protocol::{AcpEmbeddedResource, AcpError, AcpPromptContent, PromptParams};
+use crate::protocol::{AcpError, AcpPromptContent, PromptParams};
 
 /// Default maximum decoded byte size of a single ACP prompt image (1 MiB, fits within
 /// [`crate::protocol::MAX_ACP_LINE_BYTES`] even after 4/3 base64 expansion).
@@ -17,6 +21,9 @@ pub const DEFAULT_MAX_ACP_IMAGES_PER_PROMPT: usize = 8;
 
 /// Maximum allowed byte length of an image URI string (`CS-37`).
 pub const MAX_ACP_IMAGE_URI_LEN: usize = 4096;
+
+/// Maximum allowed byte length of a `data:` URI media-type header before `,` (`CS-37`).
+const MAX_DATA_URI_HEADER_LEN: usize = 256;
 
 /// Allowed image MIME types accepted fail-closed by [`decode_prompt_images`].
 pub const ALLOWED_IMAGE_MIME_TYPES: &[&str] = &[
@@ -54,34 +61,74 @@ pub trait AcpImageUriResolver: Send + Sync {
     -> Result<(String, Vec<u8>), AcpError>;
 }
 
-/// Workspace-confined `file://` image URI resolver enforcing strict lexical containment inside
-/// `workspace_root` (`R13`, `CS-34`, `CS-37`).
+/// Workspace-confined `file://` image URI resolver enforcing strict lexical containment BEFORE
+/// any filesystem I/O and race-resistant, bounded descriptor reads via [`ConfinedRoot`]
+/// (`R13`, `CS-19`, `CS-34`, `CS-37`, `CS-48`, RFC-0002 §3.3.4).
 #[derive(Debug, Clone)]
 pub struct ConfinedWorkspaceImageResolver {
-    workspace_root: PathBuf,
+    boundary: WorkspaceBoundary,
+    confined_root: Arc<ConfinedRoot>,
 }
 
 impl ConfinedWorkspaceImageResolver {
     /// Create a confined image URI resolver rooted at `workspace_root`.
     pub fn new(workspace_root: impl Into<PathBuf>) -> Result<Self, AcpError> {
         let root = workspace_root.into();
-        let canonical = std::fs::canonicalize(&root).map_err(|error| {
+        let canonical = oms_platform_user::canonicalize(&root).map_err(|error| {
             AcpError::InvalidParams(format!(
                 "invalid image workspace root `{}`: {error}",
                 root.display()
             ))
         })?;
+        let boundary = if root.is_absolute() {
+            WorkspaceBoundary::new(&root).or_else(|_| WorkspaceBoundary::new(&canonical))
+        } else {
+            WorkspaceBoundary::new(&canonical)
+        }
+        .map_err(|error| {
+            AcpError::InvalidParams(format!(
+                "invalid image workspace root `{}`: {error}",
+                root.display()
+            ))
+        })?;
+        let confined_root = ConfinedRoot::open(&canonical).map_err(|error| {
+            AcpError::InvalidParams(format!(
+                "invalid image workspace root `{}`: {error}",
+                canonical.display()
+            ))
+        })?;
         Ok(Self {
-            workspace_root: canonical,
+            boundary,
+            confined_root: Arc::new(confined_root),
         })
     }
 
-    fn resolve_confined_path(&self, uri: &str) -> Result<PathBuf, AcpError> {
+    /// Lexically verify `uri` stays inside the workspace root with zero filesystem I/O,
+    /// returning a forward-slash relative path for [`ConfinedRoot::read_file_bounded`].
+    fn resolve_confined_relative_path(&self, uri: &str) -> Result<String, AcpError> {
         let raw_path = uri.strip_prefix("file://").ok_or_else(|| {
             AcpError::InvalidParams(format!("unsupported image URI scheme: `{uri}`"))
         })?;
+        if raw_path.is_empty()
+            || raw_path
+                .bytes()
+                .any(|byte| byte < 0x20 || byte == 0x7F || matches!(byte, b'?' | b'#'))
+        {
+            return Err(AcpError::InvalidParams(
+                "image file URI must not be empty or contain control, query, or fragment bytes"
+                    .to_owned(),
+            ));
+        }
+        // Reject UNC / network-share paths (`file:////host/share` or `file://\\host\share`)
+        // purely lexically on every platform before any path or OS call.
+        if raw_path.starts_with("//") || raw_path.starts_with("\\\\") {
+            return Err(AcpError::InvalidParams(
+                "UNC and network-share image file URIs are forbidden".to_owned(),
+            ));
+        }
+
         // RFC 8089 encodes Windows drive paths as `file:///C:/...`; strip the single leading `/`
-        // before `<drive>:` on Windows so canonicalization resolves the drive path cleanly.
+        // before `<drive>:` on Windows so lexical containment compares canonical drive roots.
         #[cfg(windows)]
         let raw_path = match raw_path.as_bytes() {
             [b'/', drive, b':', ..] if drive.is_ascii_alphabetic() => {
@@ -89,39 +136,26 @@ impl ConfinedWorkspaceImageResolver {
             }
             _ => raw_path,
         };
-        if raw_path.is_empty() || raw_path.bytes().any(|byte| byte == 0) {
-            return Err(AcpError::InvalidParams(
-                "image file URI must not be empty or contain NUL bytes".to_owned(),
-            ));
-        }
 
-        // Reject relative traversal before touching the filesystem.
-        let candidate = Path::new(raw_path);
-        for component in candidate.components() {
-            if matches!(component, Component::ParentDir) {
-                return Err(AcpError::InvalidParams(
-                    "image URI path traversal (`..`) is forbidden".to_owned(),
-                ));
-            }
-        }
-
-        let target = if candidate.is_absolute() {
-            candidate.to_path_buf()
-        } else {
-            let rel = RelativeResourcePath::parse(raw_path)
-                .map_err(|error| AcpError::InvalidParams(format!("invalid image path: {error}")))?;
-            self.workspace_root.join(rel.as_str())
-        };
-
-        let canonical = std::fs::canonicalize(&target).map_err(|error| {
-            AcpError::InvalidParams(format!("image URI could not be opened: {error}"))
+        let checked = check_path_text(raw_path)
+            .map_err(|error| AcpError::InvalidParams(format!("invalid image path: {error}")))?;
+        let relative = self
+            .boundary
+            .relative_without_io(Path::new(checked))
+            .map_err(|error| {
+                AcpError::InvalidParams(format!(
+                    "image URI escapes confined workspace root: {error}"
+                ))
+            })?;
+        let rel_text = slash_text(&relative).ok_or_else(|| {
+            AcpError::InvalidParams("image URI path must be valid UTF-8".to_owned())
         })?;
-        if !canonical.starts_with(&self.workspace_root) {
+        if rel_text.is_empty() {
             return Err(AcpError::InvalidParams(
-                "image URI escapes confined workspace root".to_owned(),
+                "image URI must reference a regular file".to_owned(),
             ));
         }
-        Ok(canonical)
+        Ok(rel_text)
     }
 }
 
@@ -131,45 +165,31 @@ impl AcpImageUriResolver for ConfinedWorkspaceImageResolver {
         uri: &str,
         max_bytes: usize,
     ) -> Result<(String, Vec<u8>), AcpError> {
-        let canonical = self.resolve_confined_path(uri)?;
-        let metadata = std::fs::metadata(&canonical).map_err(|error| {
-            AcpError::InvalidParams(format!("failed inspecting image URI: {error}"))
-        })?;
-        if !metadata.is_file() {
-            return Err(AcpError::InvalidParams(
-                "image URI must reference a regular file".to_owned(),
-            ));
-        }
-        let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
-        if metadata.len() == 0 {
-            return Err(AcpError::InvalidParams(
-                "image URI references an empty file".to_owned(),
-            ));
-        }
-        if metadata.len() > max_u64 {
-            return Err(AcpError::InvalidParams(format!(
-                "image exceeds maximum decoded size ({} > {max_bytes} bytes)",
-                metadata.len()
-            )));
-        }
-
-        let bytes = std::fs::read(&canonical).map_err(|error| {
-            AcpError::InvalidParams(format!("failed reading image URI: {error}"))
-        })?;
-        if bytes.len() > max_bytes {
-            return Err(AcpError::InvalidParams(format!(
-                "image exceeds maximum decoded size ({} > {max_bytes} bytes)",
-                bytes.len()
-            )));
-        }
-        let media_type = infer_mime_from_extension(&canonical)
+        let rel_path = self.resolve_confined_relative_path(uri)?;
+        let media_type = infer_mime_from_extension(Path::new(&rel_path))
             .ok_or_else(|| {
                 AcpError::InvalidParams(
                     "unable to infer allowed image media type from file extension".to_owned(),
                 )
             })?
             .to_owned();
-        Ok((media_type, bytes))
+        let bounded = self
+            .confined_root
+            .read_file_bounded(&rel_path, max_bytes)
+            .map_err(|error| {
+                AcpError::InvalidParams(format!("failed reading confined image URI: {error}"))
+            })?;
+        if bounded.truncated {
+            return Err(AcpError::InvalidParams(format!(
+                "image exceeds maximum decoded size (> {max_bytes} bytes)"
+            )));
+        }
+        if bounded.bytes.is_empty() {
+            return Err(AcpError::InvalidParams(
+                "image URI references an empty file".to_owned(),
+            ));
+        }
+        Ok((media_type, bounded.bytes))
     }
 }
 
@@ -220,28 +240,48 @@ pub fn normalize_image_mime_type(raw: &str) -> Result<String, AcpError> {
 }
 
 /// Strictly decode RFC 4648 standard base64 with explicit pre-allocation size enforcement (`CS-37`).
+///
+/// Validates non-whitespace length and decoded byte bounds in a zero-allocation pass before
+/// allocating the bounded output buffer.
 pub fn decode_bounded_base64(input: &str, max_decoded_bytes: usize) -> Result<Vec<u8>, AcpError> {
-    let compact: Vec<u8> = input
-        .bytes()
-        .filter(|byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
-        .collect();
-    if compact.is_empty() {
+    let max_encoded_chars = max_decoded_bytes.div_ceil(3).saturating_mul(4);
+    let mut non_ws_len = 0usize;
+    let mut second_last = None;
+    let mut last = None;
+
+    for byte in input.bytes() {
+        if matches!(byte, b' ' | b'\t' | b'\r' | b'\n') {
+            continue;
+        }
+        non_ws_len = non_ws_len
+            .checked_add(1)
+            .ok_or_else(|| AcpError::InvalidParams("base64 input length overflow".to_owned()))?;
+        if non_ws_len > max_encoded_chars {
+            return Err(AcpError::InvalidParams(format!(
+                "image exceeds maximum decoded size (> {max_decoded_bytes} bytes)"
+            )));
+        }
+        second_last = last;
+        last = Some(byte);
+    }
+
+    if non_ws_len == 0 {
         return Err(AcpError::InvalidParams(
             "image base64 payload must not be empty".to_owned(),
         ));
     }
-    if !compact.len().is_multiple_of(4) {
+    if !non_ws_len.is_multiple_of(4) {
         return Err(AcpError::InvalidParams(
             "invalid base64 length: must be a multiple of 4".to_owned(),
         ));
     }
-    let padding = compact
-        .iter()
-        .rev()
-        .take(2)
-        .take_while(|&&byte| byte == b'=')
-        .count();
-    let decoded_len = (compact.len() / 4)
+
+    let padding = match (second_last, last) {
+        (Some(b'='), Some(b'=')) => 2,
+        (_, Some(b'=')) => 1,
+        _ => 0,
+    };
+    let decoded_len = (non_ws_len / 4)
         .checked_mul(3)
         .and_then(|value| value.checked_sub(padding))
         .ok_or_else(|| AcpError::InvalidParams("base64 decoded length overflow".to_owned()))?;
@@ -257,10 +297,27 @@ pub fn decode_bounded_base64(input: &str, max_decoded_bytes: usize) -> Result<Ve
     }
 
     let mut output = Vec::with_capacity(decoded_len);
-    let (chunks, _) = compact.as_chunks::<4>();
-    let total_chunks = chunks.len();
-    for (chunk_idx, &[b0, b1, b2, b3]) in chunks.iter().enumerate() {
+    let total_chunks = non_ws_len / 4;
+    let mut chunk_idx = 0usize;
+    let mut quartet = [0u8; 4];
+    let mut quartet_len = 0usize;
+
+    for byte in input.bytes() {
+        if matches!(byte, b' ' | b'\t' | b'\r' | b'\n') {
+            continue;
+        }
+        if let Some(slot) = quartet.get_mut(quartet_len) {
+            *slot = byte;
+        }
+        quartet_len += 1;
+        if quartet_len < 4 {
+            continue;
+        }
+        quartet_len = 0;
+
+        let [b0, b1, b2, b3] = quartet;
         let is_last = chunk_idx + 1 == total_chunks;
+        chunk_idx += 1;
         let v0 = decode_b64_digit(b0)?;
         let v1 = decode_b64_digit(b1)?;
 
@@ -299,6 +356,7 @@ pub fn decode_bounded_base64(input: &str, max_decoded_bytes: usize) -> Result<Ve
         }
     }
 
+    debug_assert_eq!(output.len(), decoded_len);
     Ok(output)
 }
 
@@ -348,7 +406,7 @@ pub fn decode_prompt_images(
             AcpPromptContent::Resource {
                 resource: Some(embedded),
                 ..
-            } if is_image_embedded_resource(embedded) => {
+            } if embedded.is_image_blob() => {
                 if decoded.len() >= limits.max_images_per_prompt {
                     return Err(AcpError::InvalidParams(format!(
                         "prompt exceeds maximum image count ({})",
@@ -391,15 +449,6 @@ pub fn prompt_to_content_blocks(
     Ok((blocks, images))
 }
 
-fn is_image_embedded_resource(embedded: &AcpEmbeddedResource) -> bool {
-    embedded.text.is_none()
-        && embedded.blob.is_some()
-        && embedded
-            .mime_type
-            .as_deref()
-            .is_some_and(|mime| mime.trim().to_ascii_lowercase().starts_with("image/"))
-}
-
 fn decode_image_fields(
     data: Option<&str>,
     mime_type: Option<&str>,
@@ -407,15 +456,14 @@ fn decode_image_fields(
     max_decoded_bytes: usize,
     uri_resolver: Option<&dyn AcpImageUriResolver>,
 ) -> Result<DecodedPromptImage, AcpError> {
-    if let Some(raw_uri) = uri {
-        if raw_uri.len() > MAX_ACP_IMAGE_URI_LEN {
-            return Err(AcpError::InvalidParams(format!(
-                "image URI exceeds max length {MAX_ACP_IMAGE_URI_LEN}"
-            )));
-        }
-    }
-
     if let Some(raw_data) = data {
+        if let Some(raw_uri) = uri {
+            if raw_uri.len() > MAX_ACP_IMAGE_URI_LEN {
+                return Err(AcpError::InvalidParams(format!(
+                    "image URI exceeds max length {MAX_ACP_IMAGE_URI_LEN}"
+                )));
+            }
+        }
         let trimmed = raw_data.trim();
         if trimmed.starts_with("data:") {
             return decode_data_uri(trimmed, mime_type, uri, max_decoded_bytes);
@@ -441,8 +489,16 @@ fn decode_image_fields(
     })?;
     let trimmed_uri = raw_uri.trim();
 
+    // `data:` URIs carry inline base64 payloads bounded by `max_decoded_bytes` (not the 4 KiB
+    // reference URI cap) so multi-kilobyte up to 1 MiB images decode cleanly.
     if trimmed_uri.starts_with("data:") {
         return decode_data_uri(trimmed_uri, mime_type, None, max_decoded_bytes);
+    }
+
+    if raw_uri.len() > MAX_ACP_IMAGE_URI_LEN {
+        return Err(AcpError::InvalidParams(format!(
+            "image URI exceeds max length {MAX_ACP_IMAGE_URI_LEN}"
+        )));
     }
 
     if trimmed_uri.starts_with(BlobRef::SHA256_PREFIX) {
@@ -512,6 +568,11 @@ fn decode_data_uri(
     let (header, payload) = body
         .split_once(',')
         .ok_or_else(|| AcpError::InvalidParams("malformed `data:` URI missing `,`".to_owned()))?;
+    if header.len() > MAX_DATA_URI_HEADER_LEN {
+        return Err(AcpError::InvalidParams(format!(
+            "`data:` URI header exceeds max length {MAX_DATA_URI_HEADER_LEN}"
+        )));
+    }
     let mime_part = header.strip_suffix(";base64").ok_or_else(|| {
         AcpError::InvalidParams("only `;base64` image `data:` URIs are supported".to_owned())
     })?;

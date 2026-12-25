@@ -8,16 +8,15 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
+    fmt,
     path::{Path, PathBuf},
-    sync::{
-        Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::{SystemTime, UNIX_EPOCH},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 use oms_contracts::ResourceHandleId;
+use oms_platform_fs_safe::{ConfinedRoot, FsSafeError};
+use oms_platform_user::private;
+use oms_sdk::{Clock, SystemClock};
 use serde::{Deserialize, Serialize};
 
 use crate::protocol::AcpError;
@@ -33,6 +32,12 @@ pub const MAX_HANDLE_STORE_FILE_BYTES: u64 = 1024 * 1024;
 
 /// Maximum hops allowed while following chained handle remaps before failing closed on a cycle.
 const MAX_REMAP_HOPS: usize = 8;
+
+/// Persisted schema version supported by [`AcpSessionHandleStore`].
+const HANDLE_STORE_SCHEMA_VERSION: u32 = 1;
+
+/// Maximum byte length of a persisted workspace `cwd` string (`CS-37`).
+const MAX_REMAP_CWD_BYTES: usize = 4096;
 
 /// Persisted remap record bound to an ACP protocol session handle.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,10 +64,20 @@ struct PersistedHandleMap {
 }
 
 /// Thread-safe, optionally file-backed store for ACP session & workspace handle remaps.
-#[derive(Debug)]
 pub struct AcpSessionHandleStore {
     path: Option<PathBuf>,
     entries: Mutex<BTreeMap<String, AcpSessionHandleEntry>>,
+    clock: Option<Arc<dyn Clock>>,
+}
+
+impl fmt::Debug for AcpSessionHandleStore {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AcpSessionHandleStore")
+            .field("path", &self.path)
+            .field("entry_count", &self.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl Default for AcpSessionHandleStore {
@@ -77,23 +92,29 @@ impl AcpSessionHandleStore {
         Self {
             path: None,
             entries: Mutex::new(BTreeMap::new()),
+            clock: None,
         }
     }
 
     /// Open (or create on first write) a file-backed handle remap store at `path`.
     ///
-    /// Existing valid JSON entries are loaded immediately; corrupted or oversized files fail closed.
+    /// Existing valid JSON entries are loaded immediately via a confined bounded read; corrupted,
+    /// symlinked, wrong-version, or oversized files fail closed (`CS-34`, `CS-37`).
     pub fn open(path: impl Into<PathBuf>) -> Result<Self, AcpError> {
         let path = path.into();
-        let entries = if path.exists() {
-            read_handle_file(&path)?
-        } else {
-            BTreeMap::new()
-        };
+        let _ = split_store_path(&path)?;
+        let entries = read_handle_file(&path)?;
         Ok(Self {
             path: Some(path),
             entries: Mutex::new(entries),
+            clock: None,
         })
+    }
+
+    /// Override the [`Clock`] used for `updated_at_unix_ms` timestamps (`CS-20`).
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = Some(clock);
+        self
     }
 
     fn lock(&self) -> MutexGuard<'_, BTreeMap<String, AcpSessionHandleEntry>> {
@@ -112,19 +133,17 @@ impl AcpSessionHandleStore {
         let target = target_session_id.into();
         validate_handle_id("protocol_handle", &handle)?;
         validate_handle_id("target_session_id", &target)?;
-        if let Some(dir) = &cwd {
-            if dir.is_empty() || dir.len() > 4096 || dir.bytes().any(|byte| byte == 0) {
-                return Err(AcpError::InvalidParams(
-                    "workspace remap cwd must be 1..=4096 non-NUL bytes".to_owned(),
-                ));
-            }
-        }
+        validate_optional_cwd(cwd.as_deref())?;
 
+        let updated_at_unix_ms = self
+            .clock
+            .as_deref()
+            .map_or_else(|| SystemClock.now_unix_ms(), Clock::now_unix_ms);
         let entry = AcpSessionHandleEntry {
             target_session_id: target,
             workspace_handle,
             cwd,
-            updated_at_unix_ms: now_unix_ms(),
+            updated_at_unix_ms,
         };
 
         let mut guard = self.lock();
@@ -133,9 +152,19 @@ impl AcpSessionHandleStore {
                 "persisted session handle limit ({MAX_PERSISTED_SESSION_HANDLES}) exceeded"
             )));
         }
-        guard.insert(handle, entry.clone());
+        let previous = guard.insert(handle.clone(), entry.clone());
         if let Some(path) = &self.path {
-            write_handle_file(path, &guard)?;
+            if let Err(error) = write_handle_file(path, &guard) {
+                match previous {
+                    Some(prior) => {
+                        guard.insert(handle, prior);
+                    }
+                    None => {
+                        guard.remove(&handle);
+                    }
+                }
+                return Err(error);
+            }
         }
         Ok(entry)
     }
@@ -143,13 +172,16 @@ impl AcpSessionHandleStore {
     /// Remove a handle remap entry, persisting the deletion when file-backed.
     pub fn remove(&self, protocol_handle: &str) -> Result<bool, AcpError> {
         let mut guard = self.lock();
-        let existed = guard.remove(protocol_handle).is_some();
-        if existed {
-            if let Some(path) = &self.path {
-                write_handle_file(path, &guard)?;
+        let Some(removed) = guard.remove(protocol_handle) else {
+            return Ok(false);
+        };
+        if let Some(path) = &self.path {
+            if let Err(error) = write_handle_file(path, &guard) {
+                guard.insert(protocol_handle.to_owned(), removed);
+                return Err(error);
             }
         }
-        Ok(existed)
+        Ok(true)
     }
 
     /// Look up the direct entry for `protocol_handle`, if recorded.
@@ -239,28 +271,72 @@ fn validate_handle_id(field: &str, value: &str) -> Result<(), AcpError> {
     Ok(())
 }
 
+fn validate_optional_cwd(cwd: Option<&str>) -> Result<(), AcpError> {
+    if let Some(dir) = cwd {
+        if dir.is_empty() || dir.len() > MAX_REMAP_CWD_BYTES || dir.bytes().any(|byte| byte == 0) {
+            return Err(AcpError::InvalidParams(format!(
+                "workspace remap cwd must be 1..={MAX_REMAP_CWD_BYTES} non-NUL bytes"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn split_store_path(path: &Path) -> Result<(&Path, &str), AcpError> {
+    let parent = match path.parent() {
+        Some(dir) if !dir.as_os_str().is_empty() => dir,
+        _ => Path::new("."),
+    };
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .ok_or_else(|| {
+            AcpError::InvalidParams(format!(
+                "handle store path `{}` must end with a valid UTF-8 file name",
+                path.display()
+            ))
+        })?;
+    Ok((parent, file_name))
+}
+
 fn read_handle_file(path: &Path) -> Result<BTreeMap<String, AcpSessionHandleEntry>, AcpError> {
-    let metadata = fs::metadata(path).map_err(|error| {
-        AcpError::Io(format!(
-            "failed inspecting handle store `{}`: {error}",
-            path.display()
-        ))
-    })?;
-    if metadata.len() > MAX_HANDLE_STORE_FILE_BYTES {
+    let (parent, file_name) = split_store_path(path)?;
+    let root = match ConfinedRoot::open(parent) {
+        Ok(root) => root,
+        Err(FsSafeError::NotFound { .. }) => return Ok(BTreeMap::new()),
+        Err(error) => {
+            return Err(AcpError::Io(format!(
+                "failed opening handle store directory `{}`: {error}",
+                parent.display()
+            )));
+        }
+    };
+    let max_bytes = usize::try_from(MAX_HANDLE_STORE_FILE_BYTES).unwrap_or(1024 * 1024);
+    let bounded = match root.read_file_bounded(file_name, max_bytes) {
+        Ok(read) => read,
+        Err(FsSafeError::NotFound { .. }) => return Ok(BTreeMap::new()),
+        Err(error) => {
+            return Err(AcpError::Io(format!(
+                "failed reading handle store `{}`: {error}",
+                path.display()
+            )));
+        }
+    };
+    if bounded.truncated {
         return Err(AcpError::InvalidParams(format!(
-            "handle store exceeds maximum file size ({} > {MAX_HANDLE_STORE_FILE_BYTES} bytes)",
-            metadata.len()
+            "handle store exceeds maximum file size (> {MAX_HANDLE_STORE_FILE_BYTES} bytes)"
         )));
     }
-    let raw = fs::read_to_string(path).map_err(|error| {
-        AcpError::Io(format!(
-            "failed reading handle store `{}`: {error}",
-            path.display()
-        ))
-    })?;
-    let parsed: PersistedHandleMap = serde_json::from_str(&raw).map_err(|error| {
+    let parsed: PersistedHandleMap = serde_json::from_slice(&bounded.bytes).map_err(|error| {
         AcpError::InvalidParams(format!("corrupted ACP handle store JSON: {error}"))
     })?;
+    if parsed.version != HANDLE_STORE_SCHEMA_VERSION {
+        return Err(AcpError::InvalidParams(format!(
+            "unsupported ACP handle store version {} (expected {HANDLE_STORE_SCHEMA_VERSION})",
+            parsed.version
+        )));
+    }
     if parsed.handles.len() > MAX_PERSISTED_SESSION_HANDLES {
         return Err(AcpError::InvalidParams(format!(
             "handle store entry count {} exceeds limit {MAX_PERSISTED_SESSION_HANDLES}",
@@ -270,6 +346,7 @@ fn read_handle_file(path: &Path) -> Result<BTreeMap<String, AcpSessionHandleEntr
     for (key, entry) in &parsed.handles {
         validate_handle_id("protocol_handle", key)?;
         validate_handle_id("target_session_id", &entry.target_session_id)?;
+        validate_optional_cwd(entry.cwd.as_deref())?;
     }
     Ok(parsed.handles)
 }
@@ -278,40 +355,30 @@ fn write_handle_file(
     path: &Path,
     entries: &BTreeMap<String, AcpSessionHandleEntry>,
 ) -> Result<(), AcpError> {
-    static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+    let payload = PersistedHandleMap {
+        version: HANDLE_STORE_SCHEMA_VERSION,
+        handles: entries.clone(),
+    };
+    let encoded = serde_json::to_vec_pretty(&payload)
+        .map_err(|error| AcpError::Io(format!("failed serializing handle store: {error}")))?;
+    let encoded_len = u64::try_from(encoded.len()).unwrap_or(u64::MAX);
+    if encoded_len > MAX_HANDLE_STORE_FILE_BYTES {
+        return Err(AcpError::InvalidParams(format!(
+            "handle store serialized size ({encoded_len} bytes) exceeds maximum file size ({MAX_HANDLE_STORE_FILE_BYTES} bytes)"
+        )));
+    }
 
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|error| {
+            private::create_dir_all(parent).map_err(|error| {
                 AcpError::Io(format!(
-                    "failed creating handle store parent dir `{}`: {error}",
+                    "failed creating private handle store parent dir `{}`: {error}",
                     parent.display()
                 ))
             })?;
         }
     }
-    let payload = PersistedHandleMap {
-        version: 1,
-        handles: entries.clone(),
-    };
-    let encoded = serde_json::to_vec_pretty(&payload)
-        .map_err(|error| AcpError::Io(format!("failed serializing handle store: {error}")))?;
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_ext = format!("json.{}.{seq}.tmp", std::process::id());
-    let tmp_path = path.with_extension(tmp_ext);
-    fs::write(&tmp_path, &encoded).map_err(|error| {
-        AcpError::Io(format!(
-            "failed writing temp handle store `{}`: {error}",
-            tmp_path.display()
-        ))
-    })?;
-    // On Windows `rename` fails if destination exists; remove prior file before renaming.
-    #[cfg(windows)]
-    if path.exists() {
-        drop(fs::remove_file(path));
-    }
-    fs::rename(&tmp_path, path).map_err(|error| {
-        drop(fs::remove_file(&tmp_path));
+    private::replace_file(path, &encoded).map_err(|error| {
         AcpError::Io(format!(
             "failed atomically committing handle store `{}`: {error}",
             path.display()
@@ -320,18 +387,10 @@ fn write_handle_file(
     Ok(())
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "milliseconds since the Unix epoch fit in u64 for about 584 million years"
-)]
-fn now_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_millis() as u64)
-}
-
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     #[test]
@@ -339,7 +398,7 @@ mod tests {
         let unique = format!(
             "oms-acp-handles-test-{}-{}",
             std::process::id(),
-            now_unix_ms()
+            SystemClock.now_unix_ms()
         );
         let dir = std::env::temp_dir().join(unique);
         let path = dir.join(ACP_SESSION_HANDLES_FILENAME);

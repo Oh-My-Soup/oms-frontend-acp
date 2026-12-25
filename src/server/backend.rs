@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 use super::client_channel::AcpClientChannel;
 use crate::{
     commands::AcpSlashCommandOutcome,
+    images::DecodedPromptImage,
     protocol::{
         AcpAuthMethod, AcpAvailableCommand, AcpClientProfile, AcpError, AcpPromptUsage,
         AcpSessionStateSnapshot, AuthenticateParams, AuthenticateResult, CancelParams,
@@ -51,19 +52,23 @@ pub trait AcpSessionBackend: Send + Sync {
     async fn on_initialize(&self, _profile: AcpClientProfile) {}
 
     /// Return the non-secret authentication methods advertised in `initialize.authMethods`.
-    async fn auth_methods(&self, profile: &AcpClientProfile) -> Vec<AcpAuthMethod> {
-        AcpAuthMethod::defaults(profile.auth.terminal)
+    ///
+    /// Defaults to an empty list (fail closed, `CS-34`) so backends that do not implement
+    /// credential verification never falsely advertise OAuth, env, or terminal auth.
+    async fn auth_methods(&self, _profile: &AcpClientProfile) -> Vec<AcpAuthMethod> {
+        Vec::new()
     }
 
     /// Execute ACP `authenticate` for an advertised `methodId` (never returning raw credentials).
+    ///
+    /// Fails closed with [`ERR_METHOD_NOT_FOUND`] by default (`R16`, `CS-34`).
     async fn authenticate(
         &self,
-        params: AuthenticateParams,
+        _params: AuthenticateParams,
     ) -> Result<AuthenticateResult, AcpError> {
-        Ok(AuthenticateResult {
-            authenticated: true,
-            method_id: params.method_id,
-            method_type: None,
+        Err(AcpError::Rpc {
+            code: ERR_METHOD_NOT_FOUND,
+            message: "method not supported by backend: `authenticate`".to_owned(),
         })
     }
 
@@ -169,6 +174,20 @@ pub trait AcpSessionBackend: Send + Sync {
         _args: &str,
     ) -> Result<AcpSlashCommandOutcome, AcpError> {
         Ok(AcpSlashCommandOutcome::NotHandled)
+    }
+
+    /// Run a turn with pre-decoded `PromptCapabilities.image` payloads already validated by
+    /// [`crate::server::AcpServer`] off the reader loop.
+    ///
+    /// Defaults to forwarding to [`Self::prompt`] for Wave 1 backends. Backends that consume
+    /// decoded images should override this method to avoid decoding or reading image URIs twice.
+    async fn prompt_with_images(
+        &self,
+        params: PromptParams,
+        _decoded_images: Vec<DecodedPromptImage>,
+        event_tx: mpsc::Sender<EngineEvent>,
+    ) -> Result<PromptResult, AcpError> {
+        self.prompt(params, event_tx).await
     }
 
     /// Optional structured per-prompt token/cost usage telemetry consumed on prompt completion.

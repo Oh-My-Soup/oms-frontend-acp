@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 //! OMS v2 Slot 6 Agent Client Protocol (ACP) JSON-RPC 2.0 Frontend & Attenuated Client Bridge
-//! (RFC-0001 §4.4 Slot 6, §7.7, R13, R16, R19).
+//! (RFC-0001 §4.4 Slot 6, R13, R16, R19).
 //!
 //! Provides:
 //! - [`protocol`]: JSON-RPC 2.0 framing types, full ACP method DTOs (`initialize`, `authenticate`,
@@ -14,7 +14,7 @@
 //! - [`bridge`]: Fail-closed [`AcpPermissionGate`] (`R16`) with epoch-fenced
 //!   [`AcpSessionApprovalMemory`], structured form [`AcpFormElicitor`], attenuated
 //!   [`AcpClientBridge`] enforcing `oms_kernel::delegate_capabilities` (`G_bridge ⊆ G_session`,
-//!   §7.7), and live wire wiring ([`AcpLiveWiring`], [`LiveAcpBackend`]).
+//!   `R13`), and live wire wiring ([`AcpLiveWiring`], [`LiveAcpBackend`]).
 //! - [`images`]: Bounded `PromptCapabilities.image` decoding into `ContentBlock::ImageRef`.
 //! - [`mcp`]: Per-session attenuated `mcpServers` launch configuration with secret redaction.
 //! - [`commands`]: ACP slash-command parsing, reserved built-in collision guard, and dispatch.
@@ -37,9 +37,9 @@ pub use bridge::{
     AcpTerminalOutput, AcpWireClientTransport, AcpWireFormElicitor, AcpWirePermissionResponder,
     LiveAcpBackend, MAX_CLIENT_BRIDGE_FILE_BYTES, MAX_CLIENT_BRIDGE_TERMINAL_BYTES,
     MAX_ELICITATION_MESSAGE_BYTES, MAX_ELICITATION_PROPERTIES, MAX_REMEMBERED_ACP_APPROVALS,
-    RememberedAcpApproval, compute_acp_approval_fingerprint, elicitation_to_host_ui_response,
-    elicitation_wire_params, host_ui_request_to_elicitation, is_request_allow_cacheable,
-    parse_elicitation_response,
+    MAX_REMEMBERED_ACP_BRANCHES, RememberedAcpApproval, compute_acp_approval_fingerprint,
+    elicitation_to_host_ui_response, elicitation_wire_params, host_ui_request_to_elicitation,
+    is_request_allow_cacheable, parse_elicitation_response,
 };
 pub use commands::{
     AcpSlashCommandOutcome, BUILTIN_ACP_SLASH_COMMANDS, BuiltinSlashCommandSpec,

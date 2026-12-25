@@ -18,6 +18,7 @@ use oms_contracts::{
     ToolProgressUpdate, ToolResultBlock, TurnId,
 };
 use oms_kernel::CapabilitySet;
+use oms_sdk::{Clock, SystemClock};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, mpsc};
 
@@ -25,7 +26,6 @@ use self::{
     commands::record_turn_usage,
     state::{
         BackendState, DEFAULT_IN_MEMORY_MODEL, SessionRecord, default_in_memory_session_authority,
-        now_unix_ms,
     },
 };
 use super::{AcpClientChannel, AcpSessionBackend};
@@ -37,8 +37,8 @@ use crate::{
     mcp::{AcpMcpAttenuationPolicy, AcpMcpAttenuationReport, attenuate_mcp_servers},
     protocol::{
         ACP_CONFIG_MODE_ID, ACP_CONFIG_MODEL_ID, ACP_CONFIG_THINKING_ID, ACP_DEFAULT_MODE_ID,
-        ACP_PLAN_MODE_ID, AcpAvailableCommand, AcpClientProfile, AcpConfigValue, AcpError,
-        AcpPromptUsage, AcpSessionInfo, AcpSessionStateSnapshot, AuthenticateParams,
+        ACP_PLAN_MODE_ID, AcpAuthMethod, AcpAvailableCommand, AcpClientProfile, AcpConfigValue,
+        AcpError, AcpPromptUsage, AcpSessionInfo, AcpSessionStateSnapshot, AuthenticateParams,
         AuthenticateResult, CancelParams, CancelResult, CloseSessionParams, CloseSessionResult,
         ForkSessionParams, ForkSessionResult, ListSessionsParams, ListSessionsResult,
         LoadSessionParams, LoadSessionResult, NewSessionParams, NewSessionResult, PromptParams,
@@ -61,6 +61,7 @@ pub struct InMemoryAcpBackend {
     extra_commands: Vec<AcpAvailableCommand>,
     advertise_bootstrap_commands: bool,
     context_window_size: Option<u64>,
+    clock: Arc<dyn Clock>,
 }
 
 impl Default for InMemoryAcpBackend {
@@ -88,7 +89,14 @@ impl InMemoryAcpBackend {
             extra_commands: Vec::new(),
             advertise_bootstrap_commands: false,
             context_window_size: None,
+            clock: Arc::new(SystemClock),
         }
+    }
+
+    /// Override the [`Clock`] used for session timestamps (`CS-20`).
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Enable automatic `available_commands_update` bootstrap notifications after `session/new`,
@@ -235,6 +243,141 @@ impl InMemoryAcpBackend {
             Ok((raw_session_id.to_owned(), None, None))
         }
     }
+
+    #[expect(
+        clippy::let_underscore_must_use,
+        reason = "event sends fail only when the receiver is gone, and the turn result is still returned"
+    )]
+    async fn execute_prompt_with_images(
+        &self,
+        params: PromptParams,
+        decoded_images: Vec<DecodedPromptImage>,
+        event_tx: mpsc::Sender<EngineEvent>,
+    ) -> Result<PromptResult, AcpError> {
+        let prompt_text = params.combined_text();
+        let (target_key, _, _) = self.resolve_target_key(&params.session_id)?;
+
+        let (sid, bid, lease_epoch, run_id, turn_id, call_id) = {
+            let mut guard = self.state.lock().await;
+            let rec = guard
+                .sessions
+                .get_mut(&target_key)
+                .ok_or_else(|| AcpError::SessionNotFound(params.session_id.clone()))?;
+            let rid = rec.next_run_id;
+            rec.next_run_id = rid
+                .checked_next()
+                .map_err(|error| AcpError::Io(error.to_string()))?;
+            let tid = rec.next_turn_id;
+            rec.next_turn_id = tid
+                .checked_next()
+                .map_err(|error| AcpError::Io(error.to_string()))?;
+            let cid = rec.next_call_id;
+            rec.next_call_id = cid
+                .checked_next()
+                .map_err(|error| AcpError::Io(error.to_string()))?;
+            rec.prompt_history.push(prompt_text.clone());
+            if rec.title.is_none() && !prompt_text.is_empty() {
+                rec.title = Some(prompt_text.chars().take(80).collect());
+            }
+            let image_bytes: u64 = decoded_images
+                .iter()
+                .fold(0u64, |acc, img| acc.saturating_add(img.bytes.len() as u64));
+            rec.prompt_images.extend(decoded_images);
+            record_turn_usage(
+                rec,
+                &prompt_text,
+                image_bytes,
+                rid.as_u64(),
+                tid.as_u64(),
+                self.context_window_size,
+            );
+            rec.updated_at_unix_ms = self.clock.now_unix_ms();
+
+            (
+                rec.session_id,
+                rec.branch_id,
+                rec.lease_epoch,
+                rid,
+                tid,
+                cid,
+            )
+        };
+
+        let _ = event_tx
+            .send(EngineEvent::SessionReady {
+                session_id: sid,
+                branch_id: bid,
+                lease_epoch,
+            })
+            .await;
+        let _ = event_tx
+            .send(EngineEvent::TurnStarted {
+                session_id: sid,
+                run_id,
+                turn_id,
+            })
+            .await;
+        let _ = event_tx
+            .send(EngineEvent::AssistantTextDelta {
+                session_id: sid,
+                turn_id,
+                delta: format!("Echo: {prompt_text}"),
+            })
+            .await;
+        let _ = event_tx
+            .send(EngineEvent::ToolCallStatus {
+                session_id: sid,
+                turn_id,
+                logical_call_id: call_id,
+                tool_name: "read_file".to_owned(),
+                state: EffectLifecycleState::Dispatched,
+            })
+            .await;
+        let _ = event_tx
+            .send(EngineEvent::ToolProgress(ToolProgressUpdate {
+                logical_call_id: call_id,
+                message: "reading".to_owned(),
+                bytes_processed: Some(64),
+                total_bytes: Some(64),
+            }))
+            .await;
+        let _ = event_tx
+            .send(EngineEvent::ToolCallFinished {
+                session_id: sid,
+                turn_id,
+                result: ToolResultBlock {
+                    logical_call_id: call_id,
+                    provider_call_id: None,
+                    provider_item_id: None,
+                    tool_name: "read_file".to_owned(),
+                    outcome: ToolOutcome::Completed {
+                        output: ToolOutput {
+                            content_blocks: vec![ContentBlock::Text {
+                                text: "ok".to_owned(),
+                            }],
+                            details_json: json!({ "bytes": 64 }),
+                            is_error: false,
+                            artifacts: vec![],
+                        },
+                    },
+                },
+            })
+            .await;
+        let _ = event_tx
+            .send(EngineEvent::TurnCompleted {
+                session_id: sid,
+                run_id,
+                turn_id,
+                finish_reason: ProviderFinishReason::Stop,
+            })
+            .await;
+
+        Ok(PromptResult {
+            stop_reason: "end_turn".to_owned(),
+            run_id: run_id.as_u64(),
+            turn_id: turn_id.as_u64(),
+        })
+    }
 }
 
 #[async_trait]
@@ -245,6 +388,10 @@ impl AcpSessionBackend for InMemoryAcpBackend {
 
     async fn on_initialize(&self, profile: AcpClientProfile) {
         self.state.lock().await.client_profile = profile;
+    }
+
+    async fn auth_methods(&self, profile: &AcpClientProfile) -> Vec<AcpAuthMethod> {
+        AcpAuthMethod::defaults(profile.auth.terminal)
     }
 
     async fn authenticate(
@@ -318,7 +465,7 @@ impl AcpSessionBackend for InMemoryAcpBackend {
             mcp_report,
             cumulative_usage: AcpPromptUsage::default(),
             pending_usage: BTreeMap::new(),
-            updated_at_unix_ms: now_unix_ms(),
+            updated_at_unix_ms: self.clock.now_unix_ms(),
         };
         guard.sessions.insert(key.clone(), rec);
         Ok(NewSessionResult {
@@ -349,7 +496,7 @@ impl AcpSessionBackend for InMemoryAcpBackend {
             .lease_epoch
             .checked_next()
             .map_err(|error| AcpError::Io(error.to_string()))?;
-        rec.updated_at_unix_ms = now_unix_ms();
+        rec.updated_at_unix_ms = self.clock.now_unix_ms();
         Ok(LoadSessionResult {
             session_id: params.session_id,
             branch_id: rec.branch_id.as_u64(),
@@ -447,6 +594,7 @@ impl AcpSessionBackend for InMemoryAcpBackend {
                 &target_key,
                 remapped_ws.clone(),
                 params.cwd.clone().or_else(|| remapped_cwd.clone()),
+                self.clock.now_unix_ms(),
             )?
         } else {
             return Err(AcpError::SessionNotFound(params.session_id));
@@ -473,7 +621,7 @@ impl AcpSessionBackend for InMemoryAcpBackend {
             .lease_epoch
             .checked_next()
             .map_err(|error| AcpError::Io(error.to_string()))?;
-        rec.updated_at_unix_ms = now_unix_ms();
+        rec.updated_at_unix_ms = self.clock.now_unix_ms();
 
         // Persist workspace handle remap if the handle has a workspace handle or remap.
         if was_remapped || rec.workspace_handle.is_some() {
@@ -541,7 +689,7 @@ impl AcpSessionBackend for InMemoryAcpBackend {
             mcp_report: parent.mcp_report,
             cumulative_usage: AcpPromptUsage::default(),
             pending_usage: BTreeMap::new(),
-            updated_at_unix_ms: now_unix_ms(),
+            updated_at_unix_ms: self.clock.now_unix_ms(),
         };
         guard.sessions.insert(forked_key.clone(), forked);
         Ok(ForkSessionResult {
@@ -595,7 +743,7 @@ impl AcpSessionBackend for InMemoryAcpBackend {
             .get_mut(&target_key)
             .ok_or_else(|| AcpError::SessionNotFound(params.session_id.clone()))?;
         rec.mode_id = params.mode_id;
-        rec.updated_at_unix_ms = now_unix_ms();
+        rec.updated_at_unix_ms = self.clock.now_unix_ms();
         let modes = rec.mode_state();
         let config_options = rec.config_options(&self.available_models);
         Ok(SetSessionModeResult {
@@ -647,7 +795,7 @@ impl AcpSessionBackend for InMemoryAcpBackend {
                 )));
             }
         }
-        rec.updated_at_unix_ms = now_unix_ms();
+        rec.updated_at_unix_ms = self.clock.now_unix_ms();
         let config_options = rec.config_options(&self.available_models);
         Ok(SetSessionConfigOptionResult {
             config_options,
@@ -706,143 +854,43 @@ impl AcpSessionBackend for InMemoryAcpBackend {
             .await
     }
 
-    #[expect(
-        clippy::let_underscore_must_use,
-        reason = "event sends fail only when the receiver is gone, and the turn result is still returned"
-    )]
     async fn prompt(
         &self,
         params: PromptParams,
         event_tx: mpsc::Sender<EngineEvent>,
     ) -> Result<PromptResult, AcpError> {
-        let prompt_text = params.combined_text();
         let decoded_images = decode_prompt_images(
             &params,
             &self.image_limits,
             self.image_uri_resolver.as_deref(),
         )?;
-        let (target_key, _, _) = self.resolve_target_key(&params.session_id)?;
+        self.execute_prompt_with_images(params, decoded_images, event_tx)
+            .await
+    }
 
-        let (sid, bid, lease_epoch, run_id, turn_id, call_id) = {
-            let mut guard = self.state.lock().await;
-            let rec = guard
-                .sessions
-                .get_mut(&target_key)
-                .ok_or_else(|| AcpError::SessionNotFound(params.session_id.clone()))?;
-            let rid = rec.next_run_id;
-            rec.next_run_id = rid
-                .checked_next()
-                .map_err(|error| AcpError::Io(error.to_string()))?;
-            let tid = rec.next_turn_id;
-            rec.next_turn_id = tid
-                .checked_next()
-                .map_err(|error| AcpError::Io(error.to_string()))?;
-            let cid = rec.next_call_id;
-            rec.next_call_id = cid
-                .checked_next()
-                .map_err(|error| AcpError::Io(error.to_string()))?;
-            rec.prompt_history.push(prompt_text.clone());
-            if rec.title.is_none() && !prompt_text.is_empty() {
-                rec.title = Some(prompt_text.chars().take(80).collect());
+    async fn prompt_with_images(
+        &self,
+        params: PromptParams,
+        decoded_images: Vec<DecodedPromptImage>,
+        event_tx: mpsc::Sender<EngineEvent>,
+    ) -> Result<PromptResult, AcpError> {
+        if decoded_images.len() > self.image_limits.max_images_per_prompt {
+            return Err(AcpError::InvalidParams(format!(
+                "prompt exceeds maximum image count ({})",
+                self.image_limits.max_images_per_prompt
+            )));
+        }
+        for img in &decoded_images {
+            if img.bytes.len() > self.image_limits.max_decoded_bytes {
+                return Err(AcpError::InvalidParams(format!(
+                    "image exceeds maximum decoded size ({} > {} bytes)",
+                    img.bytes.len(),
+                    self.image_limits.max_decoded_bytes
+                )));
             }
-            let image_bytes: u64 = decoded_images
-                .iter()
-                .fold(0u64, |acc, img| acc.saturating_add(img.bytes.len() as u64));
-            rec.prompt_images.extend(decoded_images);
-            record_turn_usage(
-                rec,
-                &prompt_text,
-                image_bytes,
-                rid.as_u64(),
-                tid.as_u64(),
-                self.context_window_size,
-            );
-            rec.updated_at_unix_ms = now_unix_ms();
-
-            (
-                rec.session_id,
-                rec.branch_id,
-                rec.lease_epoch,
-                rid,
-                tid,
-                cid,
-            )
-        };
-
-        let _ = event_tx
-            .send(EngineEvent::SessionReady {
-                session_id: sid,
-                branch_id: bid,
-                lease_epoch,
-            })
-            .await;
-        let _ = event_tx
-            .send(EngineEvent::TurnStarted {
-                session_id: sid,
-                run_id,
-                turn_id,
-            })
-            .await;
-        let _ = event_tx
-            .send(EngineEvent::AssistantTextDelta {
-                session_id: sid,
-                turn_id,
-                delta: format!("Echo: {prompt_text}"),
-            })
-            .await;
-        let _ = event_tx
-            .send(EngineEvent::ToolCallStatus {
-                session_id: sid,
-                turn_id,
-                logical_call_id: call_id,
-                tool_name: "read_file".to_owned(),
-                state: EffectLifecycleState::Dispatched,
-            })
-            .await;
-        let _ = event_tx
-            .send(EngineEvent::ToolProgress(ToolProgressUpdate {
-                logical_call_id: call_id,
-                message: "reading".to_owned(),
-                bytes_processed: Some(64),
-                total_bytes: Some(64),
-            }))
-            .await;
-        let _ = event_tx
-            .send(EngineEvent::ToolCallFinished {
-                session_id: sid,
-                turn_id,
-                result: ToolResultBlock {
-                    logical_call_id: call_id,
-                    provider_call_id: None,
-                    provider_item_id: None,
-                    tool_name: "read_file".to_owned(),
-                    outcome: ToolOutcome::Completed {
-                        output: ToolOutput {
-                            content_blocks: vec![ContentBlock::Text {
-                                text: "ok".to_owned(),
-                            }],
-                            details_json: json!({ "bytes": 64 }),
-                            is_error: false,
-                            artifacts: vec![],
-                        },
-                    },
-                },
-            })
-            .await;
-        let _ = event_tx
-            .send(EngineEvent::TurnCompleted {
-                session_id: sid,
-                run_id,
-                turn_id,
-                finish_reason: ProviderFinishReason::Stop,
-            })
-            .await;
-
-        Ok(PromptResult {
-            stop_reason: "end_turn".to_owned(),
-            run_id: run_id.as_u64(),
-            turn_id: turn_id.as_u64(),
-        })
+        }
+        self.execute_prompt_with_images(params, decoded_images, event_tx)
+            .await
     }
 
     async fn take_prompt_usage(

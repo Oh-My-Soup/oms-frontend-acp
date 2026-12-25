@@ -26,10 +26,10 @@ pub use self::{
 };
 use self::{
     line_io::{Inbound, InboundFrame, parse_inbound, read_message, send_json_line, write_messages},
-    turn::{TurnState, run_turn, send_session_update},
+    turn::{TurnEndGuard, TurnState, run_turn, send_session_update},
 };
 use crate::{
-    images::{AcpImageLimits, AcpImageUriResolver, decode_prompt_images},
+    images::{AcpImageLimits, AcpImageUriResolver},
     protocol::{
         ACP_CONFIG_MODE_ID, ACP_PROTOCOL_VERSION, AcpAgentCapabilities, AcpAuthMethod,
         AcpClientCapabilities, AcpClientProfile, AcpError, AgentInfo, AuthenticateParams,
@@ -214,7 +214,9 @@ impl<B: AcpSessionBackend> AcpServer<B> {
             let req = match parse_inbound(trimmed) {
                 Ok(InboundFrame::Request(request)) => request,
                 Ok(InboundFrame::Response(resp)) => {
-                    client_channel.resolve_response(resp);
+                    if resp.jsonrpc == JSONRPC_VERSION {
+                        client_channel.resolve_response(resp);
+                    }
                     continue;
                 }
                 Err(answer) => {
@@ -290,6 +292,13 @@ impl<B: AcpSessionBackend> AcpServer<B> {
     {
         self.check_initialized()?;
         let params: AuthenticateParams = parse_params(req.params)?;
+        if self.advertised_auth_methods.is_empty() {
+            return Err(AcpError::Rpc {
+                code: ERR_METHOD_NOT_FOUND,
+                message: "method not supported by backend: `authenticate`".to_owned(),
+            }
+            .to_json_rpc_error());
+        }
         let matched = self
             .advertised_auth_methods
             .iter()
@@ -580,8 +589,9 @@ impl<B: AcpSessionBackend> AcpServer<B> {
         }))
     }
 
-    /// Start the prompt of `req` in its own task, validating any `PromptCapabilities.image`
-    /// blocks fail-closed before reserving the per-session turn slot.
+    /// Start the prompt of `req` in its own task, validating and decoding any
+    /// `PromptCapabilities.image` blocks off the reader loop while reserving the per-session turn
+    /// slot with a panic-safe [`TurnEndGuard`].
     fn start_prompt(
         &self,
         req: JsonRpcRequest,
@@ -593,12 +603,6 @@ impl<B: AcpSessionBackend> AcpServer<B> {
     {
         self.check_initialized()?;
         let params = parse_params::<PromptParams>(req.params)?;
-        decode_prompt_images(
-            &params,
-            &self.image_limits,
-            self.image_uri_resolver.as_deref(),
-        )
-        .map_err(|error| error.to_json_rpc_error())?;
 
         let canonical_sid = canonical_session_key(&params.session_id);
         if active_turns
@@ -616,13 +620,24 @@ impl<B: AcpSessionBackend> AcpServer<B> {
         }
         let backend = Arc::clone(&self.backend);
         let out_tx = out_tx.clone();
+        let image_limits = self.image_limits;
+        let image_uri_resolver = self.image_uri_resolver.clone();
         let turn = Arc::new(TurnState::default());
         active_turns.insert(canonical_sid, Arc::clone(&turn));
         Ok(tokio::spawn(async move {
-            let outcome = run_turn(backend, params, Arc::clone(&turn), out_tx.clone()).await;
-            // The client can send its next prompt as soon as it has the answer, before this task
-            // has ended.
-            turn.end();
+            let turn_guard = TurnEndGuard::new(Arc::clone(&turn));
+            let outcome = run_turn(
+                backend,
+                params,
+                Arc::clone(&turn),
+                out_tx.clone(),
+                image_limits,
+                image_uri_resolver,
+            )
+            .await;
+            // Release the turn slot BEFORE sending the answer so the client can send its next
+            // prompt immediately upon receipt; `TurnEndGuard::drop` also releases it on panic/abort.
+            drop(turn_guard);
             send_answer(&out_tx, req.id, outcome).await;
         }))
     }
@@ -727,20 +742,28 @@ impl<B: AcpSessionBackend> AcpServer<B> {
         &mut self,
         params: Value,
         client_channel: &Arc<AcpClientChannel>,
-    ) -> Result<Value, JsonRpcError> {
+    ) -> Result<Value, JsonRpcError>
+    where
+        B: 'static,
+    {
         let parsed: InitializeParams = parse_optional_params(params.clone())?;
         let profile =
             AcpClientProfile::from_initialize_json(parsed.client_capabilities.clone(), &params);
 
-        let raw_methods = match &self.custom_auth_methods {
-            Some(configured) => configured
+        let raw_methods = if let Some(configured) = &self.custom_auth_methods {
+            configured
                 .iter()
                 .filter(|method| {
                     !matches!(method, AcpAuthMethod::Terminal { .. }) || profile.auth.terminal
                 })
                 .cloned()
-                .collect(),
-            None => self.backend.auth_methods(&profile).await,
+                .collect()
+        } else {
+            let backend = Arc::clone(&self.backend);
+            let auth_profile = profile.clone();
+            run_backend_call(async move { Ok(backend.auth_methods(&auth_profile).await) })
+                .await
+                .map_err(|error| error.to_json_rpc_error())?
         };
         let mut validated_methods = Vec::with_capacity(raw_methods.len().min(MAX_AUTH_METHODS));
         for method in raw_methods.into_iter().take(MAX_AUTH_METHODS) {
@@ -759,7 +782,13 @@ impl<B: AcpSessionBackend> AcpServer<B> {
         self.initialized = true;
 
         client_channel.set_client_profile(profile.clone());
-        self.backend.on_initialize(profile).await;
+        let init_backend = Arc::clone(&self.backend);
+        run_backend_call(async move {
+            init_backend.on_initialize(profile).await;
+            Ok(())
+        })
+        .await
+        .map_err(|error| error.to_json_rpc_error())?;
 
         let result = InitializeResult {
             protocol_version: ACP_PROTOCOL_VERSION,
@@ -787,7 +816,19 @@ async fn finish_session_bootstrap<B, T>(
     match result {
         Ok(value) => {
             let sid = session_id_of(&value);
-            let snapshot = backend.session_state_snapshot(&sid).await;
+            let snapshot = match run_backend_call({
+                let backend = Arc::clone(&backend);
+                let sid = sid.clone();
+                async move { Ok(backend.session_state_snapshot(&sid).await) }
+            })
+            .await
+            {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    send_answer(&out_tx, req_id, Err(error.to_json_rpc_error())).await;
+                    return;
+                }
+            };
             let mut outcome = to_outcome(Ok(value));
             let mut commands = Vec::new();
             if let Some(snap) = snapshot {
@@ -808,7 +849,19 @@ async fn finish_session_bootstrap<B, T>(
                 commands = snap.available_commands;
             }
             if commands.is_empty() {
-                commands = backend.available_commands(&sid).await;
+                commands = match run_backend_call({
+                    let backend = Arc::clone(&backend);
+                    let sid = sid.clone();
+                    async move { Ok(backend.available_commands(&sid).await) }
+                })
+                .await
+                {
+                    Ok(cmds) => cmds,
+                    Err(error) => {
+                        send_answer(&out_tx, req_id, Err(error.to_json_rpc_error())).await;
+                        return;
+                    }
+                };
             }
 
             // Strictly send the session response BEFORE any `session/update` notification so
