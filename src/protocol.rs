@@ -355,7 +355,12 @@ pub enum AcpPromptContent {
         title: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         description: Option<String>,
-        #[serde(default, alias = "mimeType", skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            rename = "mimeType",
+            alias = "mime_type",
+            skip_serializing_if = "Option::is_none"
+        )]
         mime_type: Option<String>,
     },
 }
@@ -405,8 +410,8 @@ impl PromptParams {
                 } => {
                     let label = title
                         .as_deref()
-                        .or(name.as_deref())
-                        .filter(|val| !val.is_empty());
+                        .filter(|val| !val.is_empty())
+                        .or_else(|| name.as_deref().filter(|val| !val.is_empty()));
                     let desc = description.as_deref().filter(|val| !val.is_empty());
                     match (label, desc) {
                         (Some(lbl), Some(note)) => parts.push(format!("{lbl} ({uri}): {note}")),
@@ -780,5 +785,72 @@ mod tests {
             params.combined_text(),
             "Review these files:\nfn flat() {}\nfn nested() {}\nlinked.rs (file:///linked.rs): helper module"
         );
+    }
+
+    #[test]
+    fn resource_link_empty_title_falls_back_to_non_empty_name() {
+        let raw = json!({
+            "sessionId": "s1",
+            "prompt": [
+                {
+                    "type": "resource_link",
+                    "uri": "file:///src/lib.rs",
+                    "name": "lib.rs",
+                    "title": ""
+                },
+                {
+                    "type": "resource_link",
+                    "uri": "file:///src/main.rs",
+                    "name": "main.rs",
+                    "title": "",
+                    "description": "entrypoint"
+                },
+                {
+                    "type": "resource_link",
+                    "uri": "file:///src/mod.rs",
+                    "name": "mod.rs",
+                    "title": "Module"
+                },
+                {
+                    "type": "resource_link",
+                    "uri": "file:///src/empty.rs",
+                    "name": "",
+                    "title": ""
+                }
+            ]
+        });
+        let params: PromptParams = serde_json::from_value(raw).unwrap();
+        assert_eq!(
+            params.combined_text(),
+            "lib.rs (file:///src/lib.rs)\nmain.rs (file:///src/main.rs): entrypoint\nModule (file:///src/mod.rs)\nfile:///src/empty.rs"
+        );
+    }
+
+    #[test]
+    fn resource_link_serializes_mime_type_in_camel_case_and_accepts_both_forms() {
+        let block = AcpPromptContent::ResourceLink {
+            uri: "file:///src/lib.rs".to_owned(),
+            name: Some("lib.rs".to_owned()),
+            title: None,
+            description: None,
+            mime_type: Some("text/plain".to_owned()),
+        };
+
+        let wire = serde_json::to_value(&block).unwrap();
+        assert_eq!(wire["type"], json!("resource_link"));
+        assert_eq!(wire["mimeType"], json!("text/plain"));
+        assert!(wire.get("mime_type").is_none(), "{wire}");
+
+        let from_camel: AcpPromptContent = serde_json::from_value(wire).unwrap();
+        assert_eq!(from_camel, block);
+
+        let from_snake: AcpPromptContent = serde_json::from_value(json!({
+            "type": "resource_link",
+            "uri": "file:///src/lib.rs",
+            "name": "lib.rs",
+            "mime_type": "text/plain"
+        }))
+        .unwrap();
+        assert_eq!(from_snake, block);
     }
 }

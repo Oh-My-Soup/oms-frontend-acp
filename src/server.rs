@@ -200,15 +200,22 @@ impl<B: AcpSessionBackend> AcpServer<B> {
             let id = req.id.clone();
             let started = match req.method.as_str() {
                 "session/prompt" => self.start_prompt(req, out_tx, &mut active_turns),
-                "session/load" => self.start_call(req, out_tx, |backend, params| async move {
-                    backend.load_session(params).await
-                }),
-                "session/new" => self.start_call(req, out_tx, |backend, params| async move {
-                    backend.new_session(params).await
-                }),
-                "session/fork" => self.start_call(req, out_tx, |backend, params| async move {
-                    backend.fork_session(params).await
-                }),
+                "session/load" => {
+                    self.start_call(req, out_tx, parse_params, |backend, params| async move {
+                        backend.load_session(params).await
+                    })
+                }
+                "session/new" => self.start_call(
+                    req,
+                    out_tx,
+                    parse_optional_params,
+                    |backend, params| async move { backend.new_session(params).await },
+                ),
+                "session/fork" => {
+                    self.start_call(req, out_tx, parse_params, |backend, params| async move {
+                        backend.fork_session(params).await
+                    })
+                }
                 _ => {
                     if let Some(resp) = self.dispatch(req, &active_turns).await {
                         send_json_line(out_tx, &resp).await?;
@@ -290,21 +297,21 @@ impl<B: AcpSessionBackend> AcpServer<B> {
         result
     }
 
-    /// Start `call` with the parameters of `req` in its own task.
+    /// Start `call` with the parsed parameters of `req` in its own task.
     fn start_call<P, T, F>(
         &self,
         req: JsonRpcRequest,
         out_tx: &mpsc::Sender<String>,
+        parse: impl FnOnce(Value) -> Result<P, JsonRpcError>,
         call: impl FnOnce(Arc<B>, P) -> F,
     ) -> Result<JoinHandle<()>, JsonRpcError>
     where
         B: 'static,
-        P: DeserializeOwned,
         T: Serialize + Send + 'static,
         F: Future<Output = Result<T, AcpError>> + Send + 'static,
     {
         self.check_initialized()?;
-        let running = call(Arc::clone(&self.backend), parse_params(req.params)?);
+        let running = call(Arc::clone(&self.backend), parse(req.params)?);
         let out_tx = out_tx.clone();
         Ok(tokio::spawn(async move {
             send_answer(&out_tx, req.id, to_outcome(run_backend_call(running).await)).await;
@@ -362,11 +369,7 @@ impl<B: AcpSessionBackend> AcpServer<B> {
     }
 
     fn handle_initialize(&mut self, params: Value) -> Result<Value, JsonRpcError> {
-        let parsed: InitializeParams = if params.is_null() {
-            InitializeParams::default()
-        } else {
-            parse_params(params)?
-        };
+        let parsed: InitializeParams = parse_optional_params(params)?;
         self.client_capabilities = parsed.client_capabilities;
         self.initialized = true;
         let result = InitializeResult {
@@ -438,6 +441,14 @@ fn parse_params<T: DeserializeOwned>(params: Value) -> Result<T, JsonRpcError> {
         message: format!("invalid params: {error}"),
         data: None,
     })
+}
+
+fn parse_optional_params<T: DeserializeOwned + Default>(params: Value) -> Result<T, JsonRpcError> {
+    if params.is_null() {
+        Ok(T::default())
+    } else {
+        parse_params(params)
+    }
 }
 
 fn to_outcome<T: Serialize>(result: Result<T, AcpError>) -> Result<Value, JsonRpcError> {
