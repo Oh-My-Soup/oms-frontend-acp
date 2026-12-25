@@ -833,7 +833,6 @@ impl<B: AcpSessionBackend> AcpServer<B> {
         })
         .await
         .map_err(|error| error.to_json_rpc_error())?;
-
         let result = InitializeResult {
             protocol_version: ACP_PROTOCOL_VERSION,
             agent_info: self.agent_info.clone(),
