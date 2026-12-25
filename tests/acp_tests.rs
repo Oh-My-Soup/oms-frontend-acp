@@ -441,7 +441,7 @@ async fn permission_gate_fails_closed_on_missing_malformed_timeout_error_and_hig
 }
 
 // ============================================================================
-// Attenuated AcpClientBridge Tests (§7.7, oms_kernel::delegate_capabilities)
+// Attenuated AcpClientBridge Tests (RFC-0001 R13, oms_kernel::delegate_capabilities)
 // ============================================================================
 
 struct DummyIdeTransport;

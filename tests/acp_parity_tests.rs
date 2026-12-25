@@ -12,7 +12,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -25,18 +25,22 @@ use oms_contracts::{
     ResourceHandleId, SecretHandleId, SessionId, SpeculationClass, TokenUsage,
 };
 use oms_frontend_acp::{
-    ACP_SESSION_HANDLES_FILENAME, ACP_TERMINAL_AUTH_FLAG, AcpAvailableCommand, AcpBridgeError,
-    AcpCostTelemetry, AcpElicitationOutcome, AcpElicitationProperty, AcpElicitationRequest,
-    AcpElicitationSchema, AcpError, AcpFormElicitor, AcpImageLimits, AcpMcpAttenuationPolicy,
-    AcpMcpFsDelegation, AcpMcpTransportPolicy, AcpPermissionPolicy, AcpPromptUsage, AcpServer,
-    AcpSessionBackend, AcpSessionHandleStore, CancelParams, CancelResult,
-    ConfinedWorkspaceImageResolver, ForkSessionParams, ForkSessionResult, InMemoryAcpBackend,
-    LiveAcpBackend, LoadSessionParams, LoadSessionResult, NewSessionParams, NewSessionResult,
-    PromptParams, PromptResult, SteeringParams, SteeringResult, prepare_terminal_auth_args,
-    validate_env_var_name,
+    ACP_SESSION_HANDLES_FILENAME, ACP_TERMINAL_AUTH_FLAG, AcpAuthMethod, AcpAvailableCommand,
+    AcpBridgeError, AcpCostTelemetry, AcpElicitationOutcome, AcpElicitationProperty,
+    AcpElicitationRequest, AcpElicitationSchema, AcpEmbeddedResource, AcpError, AcpFormElicitor,
+    AcpImageLimits, AcpImageUriResolver, AcpMcpAttenuationPolicy, AcpMcpFsDelegation,
+    AcpMcpServerSpec, AcpMcpTransportPolicy, AcpNameValue, AcpPermissionPolicy, AcpPromptContent,
+    AcpPromptUsage, AcpServer, AcpSessionApprovalMemory, AcpSessionBackend, AcpSessionHandleStore,
+    AcpSessionStateSnapshot, CancelParams, CancelResult, ConfinedWorkspaceImageResolver,
+    ForkSessionParams, ForkSessionResult, InMemoryAcpBackend, LiveAcpBackend, LoadSessionParams,
+    LoadSessionResult, MAX_HANDLE_STORE_FILE_BYTES, MAX_REMEMBERED_ACP_APPROVALS,
+    MAX_REMEMBERED_ACP_BRANCHES, NewSessionParams, NewSessionResult, PromptParams, PromptResult,
+    RememberedAcpApproval, SteeringParams, SteeringResult, attenuate_mcp_servers,
+    decode_bounded_base64, decode_prompt_images, elicitation_to_host_ui_response,
+    parse_elicitation_response, prepare_terminal_auth_args, validate_env_var_name,
 };
 use oms_kernel::{CapFlags, CapabilitySet, ResourceScope};
-use oms_sdk::TrustedApprovalChannel;
+use oms_sdk::{FixedClock, TrustedApprovalChannel};
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -131,7 +135,7 @@ async fn authenticate_advertises_terminal_oauth_env_methods_without_secrets_and_
  {
     // Verify env var identifier validator fails closed on `KEY=secret` injections.
     assert!(validate_env_var_name("ANTHROPIC_API_KEY").is_ok());
-    assert!(validate_env_var_name("OMS_API_KEY=sk-leaked").is_err());
+    assert!(validate_env_var_name("OMS_API_KEY=sk-test-leaked").is_err());
     assert!(validate_env_var_name("123_INVALID").is_err());
     assert!(validate_env_var_name("").is_err());
 
@@ -1287,9 +1291,7 @@ async fn prompt_capabilities_image_decodes_base64_uris_and_rejects_oversized_or_
     let backend = Arc::new(
         InMemoryAcpBackend::new()
             .with_image_limits(limits)
-            .with_image_uri_resolver(
-                Arc::clone(&resolver) as Arc<dyn oms_frontend_acp::AcpImageUriResolver>
-            ),
+            .with_image_uri_resolver(Arc::clone(&resolver) as Arc<dyn AcpImageUriResolver>),
     );
     let mut server = AcpServer::new(Arc::clone(&backend))
         .with_image_limits(limits)
@@ -1503,7 +1505,7 @@ async fn mcp_servers_launch_attenuates_capabilities_strips_dangerous_env_and_red
     .await;
     let _ = read_rpc(&mut client_r).await;
 
-    let secret_token = "sk-live-mcp-header-secret-777";
+    let secret_token = "sk-test-mcp-header-secret-777";
     send_rpc(
         &mut client_w,
         json!({
@@ -1640,9 +1642,11 @@ async fn per_prompt_usage_telemetry_emits_usage_update_and_prompt_response_usage
         AcpCostTelemetry::usd(0.03),
     );
     let delta = AcpPromptUsage::delta(&base, &curr);
+    assert_eq!(base.total_tokens, 140);
+    assert_eq!(curr.total_tokens, 340);
     assert_eq!(delta.input_tokens, 150);
     assert_eq!(delta.output_tokens, 50);
-    assert_eq!(delta.total_tokens, 215);
+    assert_eq!(delta.total_tokens, 200);
     assert_eq!(delta.cached_read_tokens, Some(30));
     assert_eq!(delta.thought_tokens, Some(15));
     assert!(delta.cost.as_ref().unwrap().amount > 0.019);
@@ -1879,4 +1883,1122 @@ async fn session_close_cancels_in_flight_prompt_without_deadlock() {
 
     drop(client_w);
     serving.await.unwrap();
+}
+
+#[tokio::test]
+async fn default_backend_auth_methods_and_authenticate_fail_closed() {
+    struct MinimalBackend;
+
+    #[async_trait]
+    impl AcpSessionBackend for MinimalBackend {
+        async fn new_session(
+            &self,
+            _params: NewSessionParams,
+        ) -> Result<NewSessionResult, AcpError> {
+            Ok(NewSessionResult {
+                session_id: "sess-1".to_owned(),
+                branch_id: 1,
+                lease_epoch: 1,
+            })
+        }
+
+        async fn load_session(
+            &self,
+            params: LoadSessionParams,
+        ) -> Result<LoadSessionResult, AcpError> {
+            Ok(LoadSessionResult {
+                session_id: params.session_id,
+                branch_id: 1,
+                lease_epoch: 1,
+                loaded: true,
+            })
+        }
+
+        async fn fork_session(
+            &self,
+            params: ForkSessionParams,
+        ) -> Result<ForkSessionResult, AcpError> {
+            Ok(ForkSessionResult {
+                session_id: "sess-2".to_owned(),
+                parent_session_id: params.session_id,
+                branch_id: 2,
+                lease_epoch: 1,
+            })
+        }
+
+        async fn prompt(
+            &self,
+            _params: PromptParams,
+            _event_tx: tokio::sync::mpsc::Sender<oms_contracts::EngineEvent>,
+        ) -> Result<PromptResult, AcpError> {
+            Ok(PromptResult {
+                stop_reason: "end_turn".to_owned(),
+                run_id: 1,
+                turn_id: 1,
+            })
+        }
+
+        async fn steer(&self, params: SteeringParams) -> Result<SteeringResult, AcpError> {
+            Ok(SteeringResult {
+                accepted: true,
+                session_id: params.session_id,
+                run_id: 1,
+            })
+        }
+
+        async fn cancel(&self, params: CancelParams) -> Result<CancelResult, AcpError> {
+            Ok(CancelResult {
+                cancelled: true,
+                session_id: params.session_id,
+            })
+        }
+    }
+
+    let backend = Arc::new(MinimalBackend);
+    assert_eq!(
+        backend
+            .auth_methods(&oms_frontend_acp::AcpClientProfile::default())
+            .await,
+        Vec::new()
+    );
+    let direct_auth = backend
+        .authenticate(oms_frontend_acp::AuthenticateParams {
+            method_id: "oauth".to_owned(),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        direct_auth,
+        AcpError::Rpc {
+            code,
+            ..
+        } if code == oms_frontend_acp::protocol::ERR_METHOD_NOT_FOUND
+    ));
+
+    // 1. Default server with minimal backend advertises no authMethods and rejects authenticate.
+    let mut server = AcpServer::new(Arc::clone(&backend));
+    let (mut client_w, server_r) = tokio::io::duplex(64 * 1024);
+    let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+    let mut client_r = BufReader::new(client_r);
+    let serving = tokio::spawn(async move {
+        server
+            .serve(BufReader::new(server_r), server_w)
+            .await
+            .unwrap();
+    });
+
+    send_rpc(
+        &mut client_w,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+    )
+    .await;
+    let init = read_rpc(&mut client_r).await;
+    assert!(
+        init["result"].get("authMethods").is_none(),
+        "minimal backend must not advertise default auth methods: {init}"
+    );
+
+    send_rpc(
+        &mut client_w,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "authenticate",
+            "params": { "methodId": "oauth" }
+        }),
+    )
+    .await;
+    let auth_err = read_rpc(&mut client_r).await;
+    assert_eq!(
+        auth_err["error"]["code"],
+        json!(oms_frontend_acp::protocol::ERR_METHOD_NOT_FOUND)
+    );
+    drop(client_w);
+    serving.await.unwrap();
+
+    // 2. Even if server configures custom auth methods, default backend::authenticate fails closed.
+    let mut custom_server =
+        AcpServer::new(backend).with_auth_methods(AcpAuthMethod::defaults(false));
+    let (mut client_w, server_r) = tokio::io::duplex(64 * 1024);
+    let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+    let mut client_r = BufReader::new(client_r);
+    let serving = tokio::spawn(async move {
+        custom_server
+            .serve(BufReader::new(server_r), server_w)
+            .await
+            .unwrap();
+    });
+
+    send_rpc(
+        &mut client_w,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+    )
+    .await;
+    let _ = read_rpc(&mut client_r).await;
+    send_rpc(
+        &mut client_w,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "authenticate",
+            "params": { "methodId": "oauth" }
+        }),
+    )
+    .await;
+    let auth_err = read_rpc(&mut client_r).await;
+    assert_eq!(
+        auth_err["error"]["code"],
+        json!(oms_frontend_acp::protocol::ERR_METHOD_NOT_FOUND)
+    );
+    drop(client_w);
+    serving.await.unwrap();
+}
+
+#[test]
+fn mcp_attenuation_blocks_loopback_bypasses_hijack_env_empty_scope_and_malformed_types() {
+    let session_auth = CapabilitySet {
+        flags: CapFlags {
+            process_spawn: true,
+            network_connect: true,
+            fs_read: true,
+            delegate: true,
+            ..CapFlags::empty()
+        },
+        resource_scope: ResourceScope::Single(5),
+        secret_scope: ResourceScope::Empty,
+    };
+    let policy = AcpMcpAttenuationPolicy::default();
+
+    // 1. Loopback bypass URLs must ALL be rejected; legitimate loopback URLs must pass.
+    let bad_urls = [
+        "http://[::1].evil.com/mcp",
+        "http://[::1]evil.com/mcp",
+        "http://[::1]:notaport/mcp",
+        "http://localhost:80\\evil.com",
+        "http://localhost:notaport",
+        "http://localhost:0/mcp",
+        "http://localhost:0080/mcp",
+        "http://localhost.evil.com/mcp",
+        "http://127.0.0.1.evil.com/mcp",
+        "http://user:pass@localhost/mcp",
+    ];
+    for (idx, url) in bad_urls.iter().enumerate() {
+        let raw = vec![json!({
+            "type": "http",
+            "name": format!("bad-url-{idx}"),
+            "url": url,
+            "headers": []
+        })];
+        let report = attenuate_mcp_servers(&raw, &session_auth, &policy).unwrap();
+        assert!(
+            report.accepted.is_empty() && report.rejected.len() == 1,
+            "expected loopback bypass `{url}` to be rejected, got {report:?}"
+        );
+    }
+
+    let good_urls = [
+        "http://localhost/mcp",
+        "http://localhost:8080/mcp",
+        "http://127.0.0.1:3000/mcp",
+        "http://[::1]/mcp",
+        "http://[::1]:9000/mcp",
+    ];
+    for (idx, url) in good_urls.iter().enumerate() {
+        let raw = vec![json!({
+            "type": "http",
+            "name": format!("good-url-{idx}"),
+            "url": url,
+            "headers": []
+        })];
+        let report = attenuate_mcp_servers(&raw, &session_auth, &policy).unwrap();
+        assert_eq!(report.accepted.len(), 1, "expected `{url}` to be accepted");
+    }
+
+    // 2. Dangerous hijack env vars and prefixes (including lowercase PATH and LD_/DYLD_/BASH_FUNC_)
+    // must be stripped.
+    let dangerous_vars = [
+        "PATH",
+        "path",
+        "PATHEXT",
+        "COMSPEC",
+        "IFS",
+        "ZDOTDIR",
+        "LD_CUSTOM_INJECT",
+        "DYLD_CUSTOM_INJECT",
+        "BASH_FUNC_evil",
+        "PYTHONHOME",
+        "RUBYLIB",
+        "PERL5LIB",
+        "JAVA_TOOL_OPTIONS",
+        "_JAVA_OPTIONS",
+        "GIT_SSH_COMMAND",
+    ];
+    let mut env_json: Vec<Value> = dangerous_vars
+        .iter()
+        .map(|name| json!({ "name": name, "value": "hijack" }))
+        .collect();
+    env_json.push(json!({ "name": "SAFE_MCP_OPTION", "value": "enabled" }));
+
+    let stdio_report = attenuate_mcp_servers(
+        &[json!({
+            "name": "stdio-check",
+            "command": "mcp-tool",
+            "args": [],
+            "env": env_json,
+        })],
+        &session_auth,
+        &policy,
+    )
+    .unwrap();
+    assert_eq!(stdio_report.accepted.len(), 1);
+    assert_eq!(
+        stdio_report.accepted[0].stripped_env_vars.len(),
+        dangerous_vars.len()
+    );
+    if let AcpMcpServerSpec::Stdio { env, .. } = &stdio_report.accepted[0].spec {
+        assert_eq!(
+            env,
+            &vec![AcpNameValue {
+                name: "SAFE_MCP_OPTION".to_owned(),
+                value: "enabled".to_owned(),
+            }]
+        );
+    } else {
+        panic!("expected stdio spec");
+    }
+
+    // 3. Invalid env and HTTP header names/values fail closed with InvalidParams.
+    for invalid_entry in [
+        json!({ "name": "bad-env-space", "command": "mcp", "env": [{ "name": "BAD NAME", "value": "1" }] }),
+        json!({ "name": "bad-env-colon", "command": "mcp", "env": [{ "name": "BAD:NAME", "value": "1" }] }),
+        json!({ "type": "http", "name": "bad-hdr-space", "url": "https://mcp.example.com", "headers": [{ "name": "Bad Header", "value": "1" }] }),
+        json!({ "type": "http", "name": "bad-hdr-colon", "url": "https://mcp.example.com", "headers": [{ "name": "Bad:Header", "value": "1" }] }),
+        json!({ "type": "http", "name": "bad-hdr-crlf", "url": "https://mcp.example.com", "headers": [{ "name": "X-Test", "value": "ok\r\nX-Injected: yes" }] }),
+        json!({ "type": 123, "name": "bad-type-num", "command": "mcp" }),
+        json!({ "type": null, "name": "bad-type-null", "command": "mcp" }),
+    ] {
+        assert!(
+            matches!(
+                attenuate_mcp_servers(&[invalid_entry], &session_auth, &policy),
+                Err(AcpError::InvalidParams(_))
+            ),
+            "expected invalid entry to fail closed"
+        );
+    }
+
+    // 4. ResourceScope::Empty session authority must reject all MCP servers fail-closed.
+    let empty_scope_auth = CapabilitySet {
+        resource_scope: ResourceScope::Empty,
+        ..session_auth
+    };
+    let empty_report = attenuate_mcp_servers(
+        &[
+            json!({ "name": "stdio-empty", "command": "mcp-tool", "env": [] }),
+            json!({ "type": "http", "name": "http-empty", "url": "https://mcp.example.com", "headers": [] }),
+        ],
+        &empty_scope_auth,
+        &policy,
+    )
+    .unwrap();
+    assert_eq!(empty_report.accepted, Vec::new());
+    assert_eq!(empty_report.rejected.len(), 2);
+
+    // 5. Debug redacts URL query/fragment/userinfo secrets on both Http and Sse specs.
+    let query_secret = "sk-test-sse-query-secret-555";
+    let sse_spec = AcpMcpServerSpec::Sse {
+        name: "events".to_owned(),
+        url: format!("https://alice:sk-test-pass@mcp.example.com/sse?api_key={query_secret}#tok"),
+        headers: vec![],
+    };
+    let sse_debug = format!("{sse_spec:?}");
+    assert!(!sse_debug.contains(query_secret), "{sse_debug}");
+    assert!(!sse_debug.contains("sk-test-pass"), "{sse_debug}");
+    assert!(sse_debug.contains("[REDACTED]"), "{sse_debug}");
+}
+
+#[test]
+fn handle_store_rejects_oversized_writes_rolls_back_failures_and_validates_loaded_state() {
+    let dir = TempDirGuard::create("handle-hardening");
+    let path = dir.path.join(ACP_SESSION_HANDLES_FILENAME);
+
+    let clock = Arc::new(FixedClock::new(1_700_000_000_000));
+    let store = AcpSessionHandleStore::open(&path)
+        .unwrap()
+        .with_clock(Arc::clone(&clock) as Arc<dyn oms_sdk::Clock>);
+    let entry = store
+        .record_remap("session:1", "session:2", None, Some("/ws/one".to_owned()))
+        .unwrap();
+    assert_eq!(entry.updated_at_unix_ms, 1_700_000_000_000);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "handle store file must be owner-only 0600");
+    }
+
+    // 1. Pre-write size cap prevents self-bricking and rolls back memory on overflow.
+    // Pre-seed 235 entries (~990 KiB) so crossing the 1 MiB cap only performs a few fsyncs.
+    let long_cwd = "/".to_owned() + &"a".repeat(4095);
+    let cap_path = dir.path.join("cap-handles.json");
+    let mut seeded = serde_json::Map::new();
+    for idx in 1..=235usize {
+        seeded.insert(
+            format!("session:{idx}"),
+            json!({
+                "targetSessionId": format!("session:target-{idx}"),
+                "cwd": long_cwd,
+                "updatedAtUnixMs": 1_700_000_000_000u64,
+            }),
+        );
+    }
+    let seeded_bytes =
+        serde_json::to_vec_pretty(&json!({ "version": 1, "handles": seeded })).unwrap();
+    assert!(
+        u64::try_from(seeded_bytes.len()).unwrap() < MAX_HANDLE_STORE_FILE_BYTES,
+        "seeded file must start under the 1 MiB cap"
+    );
+    fs::write(&cap_path, seeded_bytes).unwrap();
+
+    let cap_store = AcpSessionHandleStore::open(&cap_path).unwrap();
+    let mut hit_cap = false;
+    let mut last_inserted = 235usize;
+    for idx in 236..270 {
+        match cap_store.record_remap(
+            format!("session:{idx}"),
+            format!("session:target-{idx}"),
+            None,
+            Some(long_cwd.clone()),
+        ) {
+            Ok(_) => last_inserted = idx,
+            Err(AcpError::InvalidParams(_)) => {
+                hit_cap = true;
+                assert!(
+                    cap_store.get(&format!("session:{idx}")).is_none(),
+                    "failed write must roll back in-memory state"
+                );
+                break;
+            }
+            Err(other) => panic!("unexpected error: {other:?}"),
+        }
+    }
+    assert!(hit_cap, "expected 1 MiB file size cap to reject write");
+    assert!(cap_store.get(&format!("session:{last_inserted}")).is_some());
+    drop(cap_store);
+
+    // Reloading after size-cap rejection MUST succeed (never self-bricked).
+    let reloaded = AcpSessionHandleStore::open(&cap_path).unwrap();
+    assert!(reloaded.get(&format!("session:{last_inserted}")).is_some());
+    drop(reloaded);
+    drop(store);
+
+    // 2. Write failure rollback on record_remap and remove (replace file with directory).
+    let fail_dir = TempDirGuard::create("handle-write-fail");
+    let fail_path = fail_dir.path.join(ACP_SESSION_HANDLES_FILENAME);
+    let fail_store = AcpSessionHandleStore::open(&fail_path).unwrap();
+    fail_store
+        .record_remap("session:keep", "session:target", None, None)
+        .unwrap();
+    fs::remove_file(&fail_path).unwrap();
+    fs::create_dir(&fail_path).unwrap();
+    assert!(
+        fail_store
+            .record_remap("session:unsaved", "session:x", None, None)
+            .is_err()
+    );
+    assert!(fail_store.get("session:unsaved").is_none());
+    assert!(fail_store.remove("session:keep").is_err());
+    assert!(fail_store.get("session:keep").is_some());
+
+    // 3. Reject wrong schema version, invalid persisted cwd, and oversized files on open().
+    for (label, content) in [
+        (
+            "wrong-version.json",
+            json!({ "version": 2, "handles": {} }).to_string(),
+        ),
+        (
+            "missing-version.json",
+            json!({ "version": 0, "handles": {} }).to_string(),
+        ),
+        (
+            "empty-cwd.json",
+            json!({
+                "version": 1,
+                "handles": {
+                    "session:1": {
+                        "targetSessionId": "session:2",
+                        "cwd": "",
+                        "updatedAtUnixMs": 1
+                    }
+                }
+            })
+            .to_string(),
+        ),
+    ] {
+        let bad_file = dir.path.join(label);
+        fs::write(&bad_file, content).unwrap();
+        assert!(
+            matches!(
+                AcpSessionHandleStore::open(&bad_file),
+                Err(AcpError::InvalidParams(_))
+            ),
+            "expected `{label}` to fail closed"
+        );
+    }
+
+    let oversized_file = dir.path.join("oversized.json");
+    let oversized_len = usize::try_from(MAX_HANDLE_STORE_FILE_BYTES).unwrap() + 16;
+    fs::write(&oversized_file, vec![b' '; oversized_len]).unwrap();
+    assert!(matches!(
+        AcpSessionHandleStore::open(&oversized_file),
+        Err(AcpError::InvalidParams(_))
+    ));
+
+    #[cfg(unix)]
+    {
+        let symlink_path = dir.path.join("symlink-handles.json");
+        std::os::unix::fs::symlink(&path, &symlink_path).unwrap();
+        assert!(
+            AcpSessionHandleStore::open(&symlink_path).is_err(),
+            "symlinked handle store file must be refused"
+        );
+    }
+}
+
+#[tokio::test]
+async fn image_decoding_handles_large_data_uris_single_resolver_call_unc_rejection_and_empty_text_resource()
+ {
+    struct BlockingCountingResolver {
+        calls: AtomicUsize,
+        started: std::sync::mpsc::SyncSender<()>,
+        release: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    }
+
+    impl AcpImageUriResolver for BlockingCountingResolver {
+        fn resolve_image_uri(
+            &self,
+            _uri: &str,
+            _max_bytes: usize,
+        ) -> Result<(String, Vec<u8>), AcpError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let _ = self.started.send(());
+            if let Some(rx) = self.release.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
+            Ok(("image/png".to_owned(), b"ONCE_PNG".to_vec()))
+        }
+    }
+
+    // 1. Multi-kilobyte data: URI (> 4096 bytes) decodes cleanly when within max_decoded_bytes.
+    let raw_bytes = vec![0x42u8; 6_000];
+    // 6000 bytes of 0x42 -> 2000 groups of [0x42, 0x42, 0x42] -> "QkJC" repeated 2000 times (8000 chars).
+    let large_b64 = "QkJC".repeat(2_000);
+    let large_data_uri = format!("data:image/png;base64,{large_b64}");
+    assert!(large_data_uri.len() > oms_frontend_acp::MAX_ACP_IMAGE_URI_LEN);
+
+    let large_params = PromptParams {
+        session_id: "sess-1".to_owned(),
+        prompt: vec![AcpPromptContent::Image {
+            data: None,
+            mime_type: None,
+            uri: Some(large_data_uri),
+        }],
+        text: None,
+    };
+    let decoded = decode_prompt_images(&large_params, &AcpImageLimits::default(), None).unwrap();
+    assert_eq!(decoded.len(), 1);
+    assert_eq!(decoded[0].bytes, raw_bytes);
+    assert_eq!(decoded[0].media_type, "image/png");
+
+    // 2. Non-data URI > MAX_ACP_IMAGE_URI_LEN still fails closed; bounded base64 rejects early.
+    let oversized_file_uri = format!("file:///{}.png", "a".repeat(5_000));
+    let bad_uri_params = PromptParams {
+        session_id: "sess-1".to_owned(),
+        prompt: vec![AcpPromptContent::Image {
+            data: None,
+            mime_type: Some("image/png".to_owned()),
+            uri: Some(oversized_file_uri),
+        }],
+        text: None,
+    };
+    assert!(decode_prompt_images(&bad_uri_params, &AcpImageLimits::default(), None).is_err());
+    assert!(decode_bounded_base64(&"QUFB".repeat(50_000), 32).is_err());
+
+    // 3. ConfinedWorkspaceImageResolver rejects UNC paths, outside paths, and symlinks.
+    let dir = TempDirGuard::create("image-confined");
+    let resolver = ConfinedWorkspaceImageResolver::new(&dir.path).unwrap();
+    for forbidden_uri in [
+        "file:////attacker.invalid/share/img.png",
+        "file://\\\\attacker.invalid\\share\\img.png",
+        "file:///etc/passwd",
+        "file:///nonexistent-outside-root/secret.png",
+    ] {
+        assert!(
+            resolver.resolve_image_uri(forbidden_uri, 1024).is_err(),
+            "expected `{forbidden_uri}` to be rejected lexically"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let outside_dir = TempDirGuard::create("image-outside");
+        let outside_png = outside_dir.path.join("secret.png");
+        fs::write(&outside_png, b"SECRET_PNG").unwrap();
+        let escape_link = dir.path.join("escape.png");
+        std::os::unix::fs::symlink(&outside_png, &escape_link).unwrap();
+        assert!(
+            resolver
+                .resolve_image_uri(&format!("file://{}", escape_link.display()), 1024)
+                .is_err(),
+            "symlink escaping workspace must be refused by ConfinedRoot"
+        );
+    }
+
+    // 4. Unified empty-text embedded resource image predicate across combined_text / decode / has_image_blocks.
+    let empty_text_img = AcpEmbeddedResource {
+        uri: "file:///img.png".to_owned(),
+        text: Some(String::new()),
+        blob: Some("Y2F0".to_owned()),
+        mime_type: Some("image/png".to_owned()),
+    };
+    assert!(empty_text_img.is_image_blob());
+    let empty_text_params = PromptParams {
+        session_id: "sess-1".to_owned(),
+        prompt: vec![AcpPromptContent::Resource {
+            uri: None,
+            text: None,
+            resource: Some(empty_text_img),
+        }],
+        text: None,
+    };
+    assert!(empty_text_params.has_image_blocks());
+    assert_eq!(empty_text_params.combined_text(), "");
+    let empty_text_decoded =
+        decode_prompt_images(&empty_text_params, &AcpImageLimits::default(), None).unwrap();
+    assert_eq!(empty_text_decoded.len(), 1);
+    assert_eq!(empty_text_decoded[0].bytes, b"cat");
+
+    let nonempty_text_res = AcpEmbeddedResource {
+        uri: "file:///img.png".to_owned(),
+        text: Some("caption".to_owned()),
+        blob: Some("Y2F0".to_owned()),
+        mime_type: Some("image/png".to_owned()),
+    };
+    assert!(!nonempty_text_res.is_image_blob());
+    let nonempty_params = PromptParams {
+        session_id: "sess-1".to_owned(),
+        prompt: vec![AcpPromptContent::Resource {
+            uri: None,
+            text: None,
+            resource: Some(nonempty_text_res),
+        }],
+        text: None,
+    };
+    assert!(!nonempty_params.has_image_blocks());
+    assert_eq!(nonempty_params.combined_text(), "caption");
+    assert_eq!(
+        decode_prompt_images(&nonempty_params, &AcpImageLimits::default(), None).unwrap(),
+        Vec::new()
+    );
+
+    // 5. Over stdio, image URI decoding runs off the reader loop AND invokes resolver ONCE.
+    let (started_tx, started_rx) = std::sync::mpsc::sync_channel(1);
+    let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+    let counting_resolver = Arc::new(BlockingCountingResolver {
+        calls: AtomicUsize::new(0),
+        started: started_tx,
+        release: std::sync::Mutex::new(Some(release_rx)),
+    });
+
+    let backend =
+        Arc::new(InMemoryAcpBackend::new().with_image_uri_resolver(
+            Arc::clone(&counting_resolver) as Arc<dyn AcpImageUriResolver>
+        ));
+    let mut server = AcpServer::new(Arc::clone(&backend))
+        .with_image_uri_resolver(Arc::clone(&counting_resolver) as Arc<dyn AcpImageUriResolver>);
+    let (mut client_w, server_r) = tokio::io::duplex(64 * 1024);
+    let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+    let mut client_r = BufReader::new(client_r);
+    let serving = tokio::spawn(async move {
+        server
+            .serve(BufReader::new(server_r), server_w)
+            .await
+            .unwrap();
+    });
+
+    send_rpc(
+        &mut client_w,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+    )
+    .await;
+    let _ = read_rpc(&mut client_r).await;
+    send_rpc(
+        &mut client_w,
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {} }),
+    )
+    .await;
+    let sid = read_rpc(&mut client_r).await["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    send_rpc(
+        &mut client_w,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/prompt",
+            "params": {
+                "sessionId": sid,
+                "prompt": [{ "type": "image", "uri": "file:///virtual.png" }]
+            }
+        }),
+    )
+    .await;
+    // Wait until the blocking image resolver is actively running on the blocking pool.
+    tokio::task::spawn_blocking(move || started_rx.recv_timeout(Duration::from_secs(5)).unwrap())
+        .await
+        .unwrap();
+
+    // While image resolution is blocked, another JSON-RPC call MUST complete without blocking.
+    send_rpc(
+        &mut client_w,
+        json!({ "jsonrpc": "2.0", "id": 4, "method": "session/list", "params": {} }),
+    )
+    .await;
+    let list_resp = read_rpc(&mut client_r).await;
+    assert_eq!(list_resp["id"], json!(4));
+
+    // Unblock image resolution and confirm prompt succeeds with EXACTLY ONE resolver call.
+    release_tx.send(()).unwrap();
+    let (_updates, prompt_resp) = read_until_response(&mut client_r, json!(3)).await;
+    assert_eq!(prompt_resp["result"]["stopReason"], json!("end_turn"));
+    assert_eq!(
+        counting_resolver.calls.load(Ordering::SeqCst),
+        1,
+        "image URI resolver must be called exactly once per prompt"
+    );
+    assert_eq!(backend.decoded_images(&sid).await[0].bytes, b"ONCE_PNG");
+
+    drop(client_w);
+    serving.await.unwrap();
+}
+
+#[tokio::test]
+async fn panicking_usage_and_bootstrap_hooks_return_internal_error_without_wedging_session() {
+    struct PanickingHooksBackend {
+        panic_on_usage: AtomicBool,
+        fail_snapshot: AtomicBool,
+        trip_commands: AtomicBool,
+    }
+
+    #[async_trait]
+    impl AcpSessionBackend for PanickingHooksBackend {
+        async fn new_session(
+            &self,
+            _params: NewSessionParams,
+        ) -> Result<NewSessionResult, AcpError> {
+            Ok(NewSessionResult {
+                session_id: "sess-1".to_owned(),
+                branch_id: 1,
+                lease_epoch: 1,
+            })
+        }
+
+        async fn load_session(
+            &self,
+            params: LoadSessionParams,
+        ) -> Result<LoadSessionResult, AcpError> {
+            Ok(LoadSessionResult {
+                session_id: params.session_id,
+                branch_id: 1,
+                lease_epoch: 1,
+                loaded: true,
+            })
+        }
+
+        async fn fork_session(
+            &self,
+            params: ForkSessionParams,
+        ) -> Result<ForkSessionResult, AcpError> {
+            Ok(ForkSessionResult {
+                session_id: "sess-2".to_owned(),
+                parent_session_id: params.session_id,
+                branch_id: 2,
+                lease_epoch: 1,
+            })
+        }
+
+        async fn session_state_snapshot(
+            &self,
+            _session_id: &str,
+        ) -> Option<AcpSessionStateSnapshot> {
+            assert!(
+                !self.fail_snapshot.swap(false, Ordering::SeqCst),
+                "snapshot secret-panic-detail"
+            );
+            None
+        }
+
+        async fn available_commands(&self, _session_id: &str) -> Vec<AcpAvailableCommand> {
+            assert!(
+                !self.trip_commands.swap(false, Ordering::SeqCst),
+                "commands secret-panic-detail"
+            );
+            Vec::new()
+        }
+
+        async fn prompt(
+            &self,
+            _params: PromptParams,
+            _event_tx: tokio::sync::mpsc::Sender<oms_contracts::EngineEvent>,
+        ) -> Result<PromptResult, AcpError> {
+            Ok(PromptResult {
+                stop_reason: "end_turn".to_owned(),
+                run_id: 1,
+                turn_id: 1,
+            })
+        }
+
+        async fn take_prompt_usage(
+            &self,
+            _session_id: &str,
+            _run_id: u64,
+            _turn_id: u64,
+        ) -> Option<AcpPromptUsage> {
+            assert!(
+                !self.panic_on_usage.swap(false, Ordering::SeqCst),
+                "usage secret-panic-detail"
+            );
+            None
+        }
+
+        async fn steer(&self, params: SteeringParams) -> Result<SteeringResult, AcpError> {
+            Ok(SteeringResult {
+                accepted: true,
+                session_id: params.session_id,
+                run_id: 1,
+            })
+        }
+
+        async fn cancel(&self, params: CancelParams) -> Result<CancelResult, AcpError> {
+            Ok(CancelResult {
+                cancelled: true,
+                session_id: params.session_id,
+            })
+        }
+    }
+
+    let backend = Arc::new(PanickingHooksBackend {
+        panic_on_usage: AtomicBool::new(true),
+        fail_snapshot: AtomicBool::new(true),
+        trip_commands: AtomicBool::new(true),
+    });
+    let mut server = AcpServer::new(backend);
+    let (mut client_w, server_r) = tokio::io::duplex(64 * 1024);
+    let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+    let mut client_r = BufReader::new(client_r);
+    let serving = tokio::spawn(async move {
+        server
+            .serve(BufReader::new(server_r), server_w)
+            .await
+            .unwrap();
+    });
+
+    send_rpc(
+        &mut client_w,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+    )
+    .await;
+    let _ = read_rpc(&mut client_r).await;
+
+    // 1. session_state_snapshot panic -> clean ERR_INTERNAL (no hang, no leak).
+    send_rpc(
+        &mut client_w,
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {} }),
+    )
+    .await;
+    let snap_err = read_rpc(&mut client_r).await;
+    assert_eq!(
+        snap_err["error"]["code"],
+        json!(oms_frontend_acp::protocol::ERR_INTERNAL)
+    );
+    assert!(!snap_err.to_string().contains("secret-panic-detail"));
+
+    // 2. available_commands panic -> clean ERR_INTERNAL (no hang, no leak).
+    send_rpc(
+        &mut client_w,
+        json!({ "jsonrpc": "2.0", "id": 3, "method": "session/new", "params": {} }),
+    )
+    .await;
+    let cmd_err = read_rpc(&mut client_r).await;
+    assert_eq!(
+        cmd_err["error"]["code"],
+        json!(oms_frontend_acp::protocol::ERR_INTERNAL)
+    );
+    assert!(!cmd_err.to_string().contains("secret-panic-detail"));
+
+    // 3. take_prompt_usage panic -> clean ERR_INTERNAL AND active_turns is released!
+    send_rpc(
+        &mut client_w,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "session/prompt",
+            "params": { "sessionId": "sess-1", "text": "first" }
+        }),
+    )
+    .await;
+    let usage_err = read_rpc(&mut client_r).await;
+    assert_eq!(
+        usage_err["error"]["code"],
+        json!(oms_frontend_acp::protocol::ERR_INTERNAL)
+    );
+    assert!(!usage_err.to_string().contains("secret-panic-detail"));
+
+    // Subsequent prompt on the same session succeeds immediately (not wedged).
+    send_rpc(
+        &mut client_w,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "session/prompt",
+            "params": { "sessionId": "sess-1", "text": "second" }
+        }),
+    )
+    .await;
+    let (_updates, ok_resp) = read_until_response(&mut client_r, json!(5)).await;
+    assert_eq!(ok_resp["result"]["stopReason"], json!("end_turn"));
+
+    drop(client_w);
+    serving.await.unwrap();
+}
+
+#[tokio::test]
+async fn inbound_client_response_with_wrong_jsonrpc_version_is_ignored() {
+    let inner = Arc::new(InMemoryAcpBackend::new());
+    let live = Arc::new(LiveAcpBackend::new(inner));
+    let wiring = Arc::clone(live.wiring());
+    let mut server = AcpServer::new(live);
+
+    let (mut client_w, server_r) = tokio::io::duplex(64 * 1024);
+    let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+    let mut client_r = BufReader::new(client_r);
+    let serving = tokio::spawn(async move {
+        server
+            .serve(BufReader::new(server_r), server_w)
+            .await
+            .unwrap();
+    });
+
+    send_rpc(
+        &mut client_w,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+    )
+    .await;
+    let _ = read_rpc(&mut client_r).await;
+
+    let gate = Arc::new(
+        wiring
+            .permission_gate_for_session(
+                "session:1",
+                AcpPermissionPolicy {
+                    timeout: Duration::from_secs(5),
+                    ..AcpPermissionPolicy::default()
+                },
+            )
+            .unwrap(),
+    );
+    let req = make_approval_req("appr-ver", 1, 1, 1, ApprovalSeverity::Medium, vec![]);
+    let pending = tokio::spawn({
+        let gate = Arc::clone(&gate);
+        async move { gate.request_approval(req).await.unwrap() }
+    });
+
+    let perm_rpc = read_rpc(&mut client_r).await;
+    // Send forged response with jsonrpc "1.0" -> must be ignored.
+    send_rpc(
+        &mut client_w,
+        json!({
+            "jsonrpc": "1.0",
+            "id": perm_rpc["id"],
+            "result": { "outcome": { "outcome": "selected", "optionId": "allow_once" } }
+        }),
+    )
+    .await;
+    // Now send valid jsonrpc "2.0" rejection -> must be the one that resolves the waiter.
+    send_rpc(
+        &mut client_w,
+        json!({
+            "jsonrpc": "2.0",
+            "id": perm_rpc["id"],
+            "result": { "outcome": { "outcome": "selected", "optionId": "reject_once" } }
+        }),
+    )
+    .await;
+    assert!(matches!(
+        pending.await.unwrap(),
+        ApprovalDecision::Denied {
+            hard_denial: false,
+            ..
+        }
+    ));
+
+    drop(client_w);
+    serving.await.unwrap();
+}
+
+#[test]
+fn approval_memory_prunes_stale_epochs_bounds_branches_and_elicitation_validates_strictly() {
+    let memory = AcpSessionApprovalMemory::new();
+    let scope = ExecutionContextScope::Session {
+        session_id: SessionId::new(1),
+        branch_id: BranchId::new(1),
+    };
+
+    // 1. Fill a branch with MAX_REMEMBERED_ACP_APPROVALS entries at policy_epoch = 1.
+    for idx in 0..MAX_REMEMBERED_ACP_APPROVALS {
+        let mut req = make_approval_req(
+            &format!("appr-{idx}"),
+            1,
+            1,
+            1,
+            ApprovalSeverity::Low,
+            vec![],
+        );
+        req.binding.tool_id = format!("tool-{idx}");
+        assert!(memory.remember_allow(&req, scope.clone()));
+    }
+    assert_eq!(
+        memory.count_for_branch(SessionId::new(1), BranchId::new(1)),
+        MAX_REMEMBERED_ACP_APPROVALS
+    );
+
+    // Bump policy_epoch -> 2: stale epoch-1 entries are pruned and reject_always succeeds.
+    let mut epoch2_deny = make_approval_req("deny-e2", 1, 1, 2, ApprovalSeverity::Low, vec![]);
+    epoch2_deny.binding.tool_id = "tool-deny-e2".to_owned();
+    assert!(memory.remember_deny(&epoch2_deny));
+    assert_eq!(
+        memory.count_for_branch(SessionId::new(1), BranchId::new(1)),
+        1
+    );
+    assert_eq!(
+        memory.lookup(&epoch2_deny),
+        Some(RememberedAcpApproval::Denied)
+    );
+
+    // Fill a fresh branch with MAX_REMEMBERED_ACP_APPROVALS live allows at epoch 3, then verify
+    // reject_always evicts an allow entry rather than silently dropping the hard denial.
+    let branch2_scope = ExecutionContextScope::Session {
+        session_id: SessionId::new(2),
+        branch_id: BranchId::new(1),
+    };
+    for idx in 0..MAX_REMEMBERED_ACP_APPROVALS {
+        let mut req =
+            make_approval_req(&format!("b2-{idx}"), 2, 1, 3, ApprovalSeverity::Low, vec![]);
+        req.binding.tool_id = format!("b2-tool-{idx}");
+        assert!(memory.remember_allow(&req, branch2_scope.clone()));
+    }
+    let mut live_deny = make_approval_req("b2-deny", 2, 1, 3, ApprovalSeverity::Low, vec![]);
+    live_deny.binding.tool_id = "b2-tool-hard-deny".to_owned();
+    assert!(memory.remember_deny(&live_deny));
+    assert_eq!(
+        memory.lookup(&live_deny),
+        Some(RememberedAcpApproval::Denied)
+    );
+
+    // 2. Outer (SessionId, BranchId) map stays strictly bounded by MAX_REMEMBERED_ACP_BRANCHES.
+    let bounded_mem = AcpSessionApprovalMemory::new();
+    for sid in 1..=(MAX_REMEMBERED_ACP_BRANCHES as u64 + 32) {
+        let req = make_approval_req("br", sid, 1, 1, ApprovalSeverity::Low, vec![]);
+        let br_scope = ExecutionContextScope::Session {
+            session_id: SessionId::new(sid),
+            branch_id: BranchId::new(1),
+        };
+        assert!(bounded_mem.remember_allow(&req, br_scope));
+    }
+    assert_eq!(bounded_mem.branch_count(), MAX_REMEMBERED_ACP_BRANCHES);
+
+    // When all MAX_REMEMBERED_ACP_BRANCHES branches carry live denials, remember_allow must not
+    // evict any denial-bearing branch.
+    let deny_mem = AcpSessionApprovalMemory::new();
+    for sid in 1..=(MAX_REMEMBERED_ACP_BRANCHES as u64) {
+        let req = make_approval_req("dn", sid, 1, 1, ApprovalSeverity::Low, vec![]);
+        assert!(deny_mem.remember_deny(&req));
+    }
+    let extra_allow = make_approval_req(
+        "extra-allow",
+        MAX_REMEMBERED_ACP_BRANCHES as u64 + 99,
+        1,
+        1,
+        ApprovalSeverity::Low,
+        vec![],
+    );
+    assert!(!deny_mem.remember_allow(&extra_allow, scope));
+    assert_eq!(deny_mem.branch_count(), MAX_REMEMBERED_ACP_BRANCHES);
+
+    // 3. Notify with {"acknowledged": false} returns Dismissed; true returns Acknowledged.
+    let notify = HostUiRequest::Notify {
+        request_id: "n-1".to_owned(),
+        title: "Heads up".to_owned(),
+        body: "Check status".to_owned(),
+    };
+    let mut ack_false = BTreeMap::new();
+    ack_false.insert("acknowledged".to_owned(), json!(false));
+    assert_eq!(
+        elicitation_to_host_ui_response(&notify, &AcpElicitationOutcome::Accepted(ack_false)),
+        HostUiResponse::Dismissed {
+            request_id: "n-1".to_owned(),
+        }
+    );
+    let mut ack_true = BTreeMap::new();
+    ack_true.insert("acknowledged".to_owned(), json!(true));
+    assert_eq!(
+        elicitation_to_host_ui_response(&notify, &AcpElicitationOutcome::Accepted(ack_true)),
+        HostUiResponse::Acknowledged {
+            request_id: "n-1".to_owned(),
+        }
+    );
+
+    // 4. parse_elicitation_response fails closed on unknown keys.
+    let mut props = BTreeMap::new();
+    props.insert(
+        "value".to_owned(),
+        AcpElicitationProperty::string_field("Value", None),
+    );
+    let schema = AcpElicitationSchema::object(props.clone(), vec!["value".to_owned()]).unwrap();
+    assert_eq!(
+        parse_elicitation_response(
+            &json!({ "action": "accept", "content": { "value": "ok", "extra": "evil" } }),
+            &schema,
+        ),
+        AcpElicitationOutcome::Cancelled
+    );
+
+    // 5. AcpElicitationRequest::validate rejects non-object schema kind and missing required key.
+    let bad_kind_req = AcpElicitationRequest {
+        mode: "form".to_owned(),
+        session_id: "sess-1".to_owned(),
+        message: "Fill form".to_owned(),
+        requested_schema: AcpElicitationSchema {
+            kind: "string".to_owned(),
+            properties: props.clone(),
+            required: vec!["value".to_owned()],
+        },
+        contains_secret_field: false,
+    };
+    assert!(bad_kind_req.validate().is_err());
+
+    let bad_req_field = AcpElicitationRequest {
+        mode: "form".to_owned(),
+        session_id: "sess-1".to_owned(),
+        message: "Fill form".to_owned(),
+        requested_schema: AcpElicitationSchema {
+            kind: "object".to_owned(),
+            properties: props,
+            required: vec!["missing_key".to_owned()],
+        },
+        contains_secret_field: false,
+    };
+    assert!(bad_req_field.validate().is_err());
 }
