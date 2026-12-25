@@ -1,4 +1,4 @@
-//! Wave 2 ACP protocol DTOs: authentication, extended client/agent capabilities,
+//! ACP session and capability DTOs: authentication, extended client/agent capabilities,
 //! session management (`list`, `resume`, `close`, `set_mode`, `set_config_option`),
 //! slash-command advertisements, and per-prompt token/cost usage telemetry.
 
@@ -274,8 +274,8 @@ pub struct AcpElicitationCapabilities {
     pub url: bool,
 }
 
-/// Full negotiated client capability profile combining Wave 1 [`AcpClientCapabilities`]
-/// with Wave 2 `auth` and `elicitation` capabilities.
+/// Full negotiated client capability profile combining base [`AcpClientCapabilities`]
+/// with `auth` and `elicitation` capabilities.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AcpClientProfile {
     pub capabilities: AcpClientCapabilities,
@@ -284,8 +284,8 @@ pub struct AcpClientProfile {
 }
 
 impl AcpClientProfile {
-    /// Extract extended auth & elicitation capabilities from raw `initialize` params JSON
-    /// while preserving Wave 1 [`AcpClientCapabilities`].
+    /// Extract extended `auth` and `elicitation` capabilities from raw `initialize` params JSON
+    /// while preserving base [`AcpClientCapabilities`].
     pub fn from_initialize_json(capabilities: AcpClientCapabilities, raw_params: &Value) -> Self {
         let client_caps = raw_params
             .get("clientCapabilities")
@@ -727,8 +727,9 @@ pub struct AcpAvailableCommand {
     pub input: Option<AcpAvailableCommandInput>,
 }
 
-/// Optional Wave 2 session state snapshot attached by backends to enrich `session/new`,
-/// `session/load`, `session/resume`, and `session/fork` responses without breaking Wave 1 structs.
+/// Optional session state snapshot attached by backends to enrich `session/new`,
+/// `session/load`, `session/resume`, and `session/fork` responses without altering core
+/// session result structs.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AcpSessionStateSnapshot {
     pub modes: Option<AcpSessionModeState>,

@@ -1,6 +1,6 @@
 //! Built-in deterministic in-memory backend for integration testing and local use.
 //!
-//! Supports full Wave 1 + Wave 2 ACP parity: `authenticate`, `session/new`, `session/load`,
+//! Supports the full ACP method surface: `authenticate`, `session/new`, `session/load`,
 //! `session/list`, `session/resume` (with persisted workspace handle remaps), `session/fork`,
 //! `session/close`, `session/set_mode`, `session/set_config_option`, `available_commands_update`,
 //! slash-command dispatch, decoded `PromptCapabilities.image` tracking, per-session attenuated
@@ -71,7 +71,9 @@ impl Default for InMemoryAcpBackend {
 }
 
 impl InMemoryAcpBackend {
-    /// Create a Wave 1 backwards-compatible deterministic in-memory ACP backend.
+    /// Create a deterministic in-memory ACP backend with default settings (bootstrap
+    /// `available_commands_update` notifications disabled until opted in via
+    /// [`Self::with_bootstrap_commands`]).
     pub fn new() -> Self {
         Self {
             state: Mutex::new(BackendState::new()),

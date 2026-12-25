@@ -27,8 +27,9 @@ use crate::{
 /// Backend port invoked by [`crate::server::AcpServer`] to execute ACP session operations against
 /// an OMS runtime.
 ///
-/// All Wave 2 methods provide backwards-compatible default implementations so Wave 1 backends
-/// implementing only the core 6 methods continue to compile and run unmodified.
+/// Optional lifecycle, authentication, MCP, slash-command, image, and telemetry methods provide
+/// backwards-compatible default implementations so minimal backends implementing only the core 6
+/// session methods continue to compile and run unmodified.
 #[async_trait]
 pub trait AcpSessionBackend: Send + Sync {
     async fn new_session(&self, params: NewSessionParams) -> Result<NewSessionResult, AcpError>;
@@ -209,8 +210,9 @@ pub trait AcpSessionBackend: Send + Sync {
     /// Run a turn with pre-decoded `PromptCapabilities.image` payloads already validated by
     /// [`crate::server::AcpServer`] off the reader loop.
     ///
-    /// Defaults to forwarding to [`Self::prompt`] for Wave 1 backends. Backends that consume
-    /// decoded images should override this method to avoid decoding or reading image URIs twice.
+    /// Defaults to forwarding to [`Self::prompt`] for minimal backends that do not consume
+    /// decoded images. Backends that consume decoded images should override this method to
+    /// avoid decoding or reading image URIs twice.
     async fn prompt_with_images(
         &self,
         params: PromptParams,

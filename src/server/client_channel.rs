@@ -222,7 +222,7 @@ impl AcpClientChannel {
 
     /// Route an inbound JSON-RPC response from the IDE client to its matching pending request.
     ///
-    /// Unmatched responses are silently ignored per JSON-RPC 2.0 / Wave 1 protocol guarantees.
+    /// Unmatched responses are silently ignored per JSON-RPC 2.0 response-correlation guarantees.
     pub(crate) fn resolve_response(&self, response: JsonRpcResponse) -> bool {
         let sender = self.lock_pending().remove(&response.id);
         let Some(tx) = sender else {

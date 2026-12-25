@@ -32,8 +32,9 @@ use oms_frontend_acp::{
     AcpMcpAttenuationPolicy, AcpMcpFsDelegation, AcpMcpServerSpec, AcpMcpTransportPolicy,
     AcpNameValue, AcpPermissionPolicy, AcpPromptContent, AcpPromptUsage, AcpServer,
     AcpSessionApprovalMemory, AcpSessionBackend, AcpSessionHandleStore, AcpSessionStateSnapshot,
-    CancelParams, CancelResult, ConfinedWorkspaceImageResolver, ForkSessionParams,
-    ForkSessionResult, InMemoryAcpBackend, LiveAcpBackend, LoadSessionParams, LoadSessionResult,
+    CancelParams, CancelResult, CloseSessionParams, CloseSessionResult,
+    ConfinedWorkspaceImageResolver, ForkSessionParams, ForkSessionResult, InMemoryAcpBackend,
+    ListSessionsParams, ListSessionsResult, LiveAcpBackend, LoadSessionParams, LoadSessionResult,
     MAX_HANDLE_STORE_FILE_BYTES, MAX_REMEMBERED_ACP_APPROVALS, MAX_REMEMBERED_ACP_BRANCHES,
     NewSessionParams, NewSessionResult, PromptParams, PromptResult, RememberedAcpApproval,
     ResumeSessionParams, SteeringParams, SteeringResult, attenuate_mcp_servers,
@@ -1820,13 +1821,13 @@ async fn session_close_cancels_in_flight_prompt_without_deadlock() {
 
         async fn close_session(
             &self,
-            params: oms_frontend_acp::CloseSessionParams,
-        ) -> Result<oms_frontend_acp::CloseSessionResult, AcpError> {
+            params: CloseSessionParams,
+        ) -> Result<CloseSessionResult, AcpError> {
             self.closed_sessions
                 .lock()
                 .await
                 .push(params.session_id.clone());
-            Ok(oms_frontend_acp::CloseSessionResult {
+            Ok(CloseSessionResult {
                 closed: true,
                 session_id: params.session_id,
             })
@@ -3967,6 +3968,328 @@ async fn unsupported_backend_mcp_servers_fail_closed_without_mutating_or_creatin
     assert_eq!(backend.created.load(Ordering::SeqCst), 1);
     assert_eq!(backend.loaded.load(Ordering::SeqCst), 2);
     assert_eq!(backend.forked.load(Ordering::SeqCst), 1);
+
+    drop(client_w);
+    serving.await.unwrap();
+}
+
+#[tokio::test]
+async fn post_fork_mcp_configuration_failure_closes_orphaned_fork_and_propagates_error() {
+    struct DynamicPostForkMcpFailBackend {
+        inner: InMemoryAcpBackend,
+        fail_configure_mcp: AtomicBool,
+        fail_close_cleanup: AtomicBool,
+        events: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl DynamicPostForkMcpFailBackend {
+        fn record(&self, event: impl Into<String>) {
+            self.events.lock().unwrap().push(event.into());
+        }
+
+        fn take_events(&self) -> Vec<String> {
+            std::mem::take(&mut *self.events.lock().unwrap())
+        }
+    }
+
+    #[async_trait]
+    impl AcpSessionBackend for DynamicPostForkMcpFailBackend {
+        async fn new_session(
+            &self,
+            params: NewSessionParams,
+        ) -> Result<NewSessionResult, AcpError> {
+            self.inner.new_session(params).await
+        }
+
+        async fn load_session(
+            &self,
+            params: LoadSessionParams,
+        ) -> Result<LoadSessionResult, AcpError> {
+            self.inner.load_session(params).await
+        }
+
+        async fn list_sessions(
+            &self,
+            params: ListSessionsParams,
+        ) -> Result<ListSessionsResult, AcpError> {
+            self.inner.list_sessions(params).await
+        }
+
+        async fn fork_session(
+            &self,
+            params: ForkSessionParams,
+        ) -> Result<ForkSessionResult, AcpError> {
+            let forked = self.inner.fork_session(params).await?;
+            self.record(format!("fork:{}", forked.session_id));
+            Ok(forked)
+        }
+
+        async fn close_session(
+            &self,
+            params: CloseSessionParams,
+        ) -> Result<CloseSessionResult, AcpError> {
+            self.record(format!("close:{}", params.session_id));
+            if self.fail_close_cleanup.load(Ordering::SeqCst) {
+                return Err(AcpError::Rpc {
+                    code: oms_frontend_acp::protocol::ERR_METHOD_NOT_FOUND,
+                    message: "close_session unavailable during cleanup".to_owned(),
+                });
+            }
+            self.inner.close_session(params).await
+        }
+
+        async fn validate_session_mcp_servers(
+            &self,
+            mcp_servers: &[Value],
+        ) -> Result<(), AcpError> {
+            self.record("validate_mcp");
+            self.inner.validate_session_mcp_servers(mcp_servers).await
+        }
+
+        async fn configure_session_mcp_servers(
+            &self,
+            session_id: &str,
+            mcp_servers: Vec<Value>,
+        ) -> Result<(), AcpError> {
+            self.record(format!("configure_mcp:{session_id}"));
+            if self.fail_configure_mcp.load(Ordering::SeqCst) {
+                return Err(AcpError::Io("mcp runtime attach failed".to_owned()));
+            }
+            self.inner
+                .configure_session_mcp_servers(session_id, mcp_servers)
+                .await
+        }
+
+        async fn session_state_snapshot(
+            &self,
+            session_id: &str,
+        ) -> Option<AcpSessionStateSnapshot> {
+            self.inner.session_state_snapshot(session_id).await
+        }
+
+        async fn available_commands(&self, session_id: &str) -> Vec<AcpAvailableCommand> {
+            self.inner.available_commands(session_id).await
+        }
+
+        async fn prompt(
+            &self,
+            params: PromptParams,
+            event_tx: tokio::sync::mpsc::Sender<oms_contracts::EngineEvent>,
+        ) -> Result<PromptResult, AcpError> {
+            self.inner.prompt(params, event_tx).await
+        }
+
+        async fn steer(&self, params: SteeringParams) -> Result<SteeringResult, AcpError> {
+            self.inner.steer(params).await
+        }
+
+        async fn cancel(&self, params: CancelParams) -> Result<CancelResult, AcpError> {
+            self.inner.cancel(params).await
+        }
+    }
+
+    let backend = Arc::new(DynamicPostForkMcpFailBackend {
+        inner: InMemoryAcpBackend::new().with_bootstrap_commands(true),
+        fail_configure_mcp: AtomicBool::new(true),
+        fail_close_cleanup: AtomicBool::new(false),
+        events: std::sync::Mutex::new(Vec::new()),
+    });
+    let mut server = AcpServer::new(Arc::clone(&backend));
+    let (mut client_w, server_r) = tokio::io::duplex(64 * 1024);
+    let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+    let mut client_r = BufReader::new(client_r);
+    let serving = tokio::spawn(async move {
+        server
+            .serve(BufReader::new(server_r), server_w)
+            .await
+            .unwrap();
+    });
+
+    send_rpc(
+        &mut client_w,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+    )
+    .await;
+    let _ = read_rpc(&mut client_r).await;
+
+    // Create parent session and consume its bootstrap `available_commands_update`.
+    send_rpc(
+        &mut client_w,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": { "cwd": "/workspace/parent" }
+        }),
+    )
+    .await;
+    let created = read_rpc(&mut client_r).await;
+    let parent_sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    assert_eq!(parent_sid, "session:1");
+    let bootstrap_notif = read_rpc(&mut client_r).await;
+    assert_eq!(
+        bootstrap_notif["params"]["update"]["sessionUpdate"],
+        json!("available_commands_update")
+    );
+
+    let valid_mcp = json!([{ "name": "docs", "command": "mcp-docs", "args": [], "env": [] }]);
+
+    // 1. Pre-fork validation succeeds, fork creates `session:2`, dynamic post-fork MCP config
+    // fails -> server closes orphaned `session:2`, emits no bootstrap notification, and propagates
+    // the configuration error.
+    send_rpc(
+        &mut client_w,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/fork",
+            "params": {
+                "sessionId": parent_sid,
+                "label": "dynamic-mcp-fail",
+                "mcpServers": valid_mcp
+            }
+        }),
+    )
+    .await;
+    let fork_err = read_rpc(&mut client_r).await;
+    assert_eq!(
+        fork_err["id"],
+        json!(3),
+        "no stray notification before error: {fork_err}"
+    );
+    assert_eq!(
+        fork_err["error"]["code"],
+        json!(oms_frontend_acp::protocol::ERR_INTERNAL)
+    );
+    assert!(
+        fork_err["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("mcp runtime attach failed"),
+        "{fork_err}"
+    );
+    assert_eq!(
+        backend.take_events(),
+        vec![
+            "validate_mcp",
+            "fork:session:2",
+            "configure_mcp:session:2",
+            "close:session:2",
+        ]
+    );
+
+    // Verify orphaned `session:2` was actually removed and only the parent session remains.
+    send_rpc(
+        &mut client_w,
+        json!({ "jsonrpc": "2.0", "id": 4, "method": "session/list", "params": {} }),
+    )
+    .await;
+    let list_resp = read_rpc(&mut client_r).await;
+    let sessions = list_resp["result"]["sessions"].as_array().unwrap();
+    assert_eq!(
+        sessions.len(),
+        1,
+        "orphaned fork must be cleaned up: {list_resp}"
+    );
+    assert_eq!(sessions[0]["sessionId"], json!("session:1"));
+
+    // Prompting the cleaned-up fork ID fails with SessionNotFound.
+    send_rpc(
+        &mut client_w,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "session/prompt",
+            "params": { "sessionId": "session:2", "text": "must not exist" }
+        }),
+    )
+    .await;
+    let orphan_prompt_err = read_rpc(&mut client_r).await;
+    assert_eq!(
+        orphan_prompt_err["error"]["code"],
+        json!(oms_frontend_acp::protocol::ERR_INVALID_PARAMS)
+    );
+
+    // 2. Even when best-effort `close_session` cleanup fails, the server still attempts cleanup
+    // on the orphaned fork ID and propagates the original MCP configuration error unmasked.
+    backend.fail_close_cleanup.store(true, Ordering::SeqCst);
+    send_rpc(
+        &mut client_w,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "session/fork",
+            "params": {
+                "sessionId": parent_sid,
+                "mcpServers": valid_mcp
+            }
+        }),
+    )
+    .await;
+    let masked_check_err = read_rpc(&mut client_r).await;
+    assert_eq!(masked_check_err["id"], json!(6));
+    assert_eq!(
+        masked_check_err["error"]["code"],
+        json!(oms_frontend_acp::protocol::ERR_INTERNAL)
+    );
+    assert!(
+        masked_check_err["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("mcp runtime attach failed"),
+        "cleanup failure must not mask original MCP error: {masked_check_err}"
+    );
+    assert_eq!(
+        backend.take_events(),
+        vec![
+            "validate_mcp",
+            "fork:session:3",
+            "configure_mcp:session:3",
+            "close:session:3",
+        ]
+    );
+
+    // 3. When post-fork MCP configuration succeeds, `close_session` is NOT called and the fork
+    // survives with its attenuated MCP report and bootstrap commands notification.
+    backend.fail_configure_mcp.store(false, Ordering::SeqCst);
+    backend.fail_close_cleanup.store(false, Ordering::SeqCst);
+    send_rpc(
+        &mut client_w,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "session/fork",
+            "params": {
+                "sessionId": parent_sid,
+                "mcpServers": valid_mcp
+            }
+        }),
+    )
+    .await;
+    let fork_ok = read_rpc(&mut client_r).await;
+    assert_eq!(fork_ok["id"], json!(7));
+    assert_eq!(fork_ok["result"]["sessionId"], json!("session:4"));
+    assert_eq!(fork_ok["result"]["parentSessionId"], json!("session:1"));
+    let fork_cmds_notif = read_rpc(&mut client_r).await;
+    assert_eq!(fork_cmds_notif["params"]["sessionId"], json!("session:4"));
+    assert_eq!(
+        fork_cmds_notif["params"]["update"]["sessionUpdate"],
+        json!("available_commands_update")
+    );
+    assert_eq!(
+        backend.take_events(),
+        vec!["validate_mcp", "fork:session:4", "configure_mcp:session:4"]
+    );
+    assert_eq!(
+        backend
+            .inner
+            .mcp_attenuation_report("session:4")
+            .await
+            .unwrap()
+            .accepted
+            .len(),
+        1
+    );
 
     drop(client_w);
     serving.await.unwrap();
