@@ -106,11 +106,11 @@ impl ConfinedWorkspaceImageResolver {
     /// Lexically verify `uri` stays inside the workspace root with zero filesystem I/O,
     /// returning a forward-slash relative path for [`ConfinedRoot::read_file_bounded`].
     fn resolve_confined_relative_path(&self, uri: &str) -> Result<String, AcpError> {
-        let raw_path = uri.strip_prefix("file://").ok_or_else(|| {
+        let after_scheme = uri.strip_prefix("file://").ok_or_else(|| {
             AcpError::InvalidParams(format!("unsupported image URI scheme: `{uri}`"))
         })?;
-        if raw_path.is_empty()
-            || raw_path
+        if after_scheme.is_empty()
+            || after_scheme
                 .bytes()
                 .any(|byte| byte < 0x20 || byte == 0x7F || matches!(byte, b'?' | b'#'))
         {
@@ -119,16 +119,45 @@ impl ConfinedWorkspaceImageResolver {
                     .to_owned(),
             ));
         }
-        // Reject UNC / network-share paths (`file:////host/share` or `file://\\host\share`)
-        // purely lexically on every platform before any path or OS call.
-        if raw_path.starts_with("//") || raw_path.starts_with("\\\\") {
+
+        // Enforce RFC 8089 `file://` authority rules strictly: only an empty authority
+        // (`file:///...`) or `localhost` (`file://localhost/...`) is permitted; reject any
+        // non-local host authority or bare relative form before path confinement checks.
+        let raw_path = if after_scheme.starts_with('/') {
+            after_scheme
+        } else if after_scheme.starts_with("\\\\") {
+            return Err(AcpError::InvalidParams(
+                "UNC and network-share image file URIs are forbidden".to_owned(),
+            ));
+        } else {
+            let Some((authority, _)) = after_scheme.split_once('/') else {
+                return Err(AcpError::InvalidParams(
+                    "image file URI must use an empty or `localhost` authority with an absolute path"
+                        .to_owned(),
+                ));
+            };
+            if !authority.eq_ignore_ascii_case("localhost") {
+                return Err(AcpError::InvalidParams(
+                    "image file URI must use an empty or `localhost` authority".to_owned(),
+                ));
+            }
+            after_scheme
+                .get(authority.len()..)
+                .ok_or_else(|| AcpError::InvalidParams("invalid image file URI path".to_owned()))?
+        };
+
+        // Reject UNC / network-share paths (`file:////host/share`, `file://localhost//host/share`,
+        // or backslash-prefixed paths) purely lexically on every platform before any path or OS call.
+        if raw_path.starts_with("//") || raw_path.starts_with("/\\") || raw_path.starts_with("\\\\")
+        {
             return Err(AcpError::InvalidParams(
                 "UNC and network-share image file URIs are forbidden".to_owned(),
             ));
         }
 
-        // RFC 8089 encodes Windows drive paths as `file:///C:/...`; strip the single leading `/`
-        // before `<drive>:` on Windows so lexical containment compares canonical drive roots.
+        // RFC 8089 encodes Windows drive paths as `file:///C:/...` (or `file://localhost/C:/...`);
+        // strip the single leading `/` before `<drive>:` on Windows so lexical containment
+        // compares canonical drive roots.
         #[cfg(windows)]
         let raw_path = match raw_path.as_bytes() {
             [b'/', drive, b':', ..] if drive.is_ascii_alphabetic() => {

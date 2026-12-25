@@ -449,6 +449,24 @@ impl PromptParams {
         })
     }
 
+    /// Returns `true` when every structured content block in `self.prompt` is plain user text
+    /// (excluding `Image`, `Resource`, and `ResourceLink` attachments).
+    pub fn is_pure_text(&self) -> bool {
+        self.prompt
+            .iter()
+            .all(|block| matches!(block, AcpPromptContent::Text { .. }))
+    }
+
+    /// Extract prompt text only when the prompt consists exclusively of user `Text` blocks (and
+    /// optional fallback `text`), returning `None` if any `Image`, `Resource`, or `ResourceLink`
+    /// block is present (`R16`).
+    pub fn pure_user_text(&self) -> Option<String> {
+        if !self.is_pure_text() {
+            return None;
+        }
+        Some(self.combined_text())
+    }
+
     /// Extract combined user prompt text across structured content blocks and fallback `text`.
     pub fn combined_text(&self) -> String {
         let mut parts: Vec<String> = Vec::new();

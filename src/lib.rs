@@ -61,7 +61,7 @@ pub use mcp::{
     AcpMcpAttenuationPolicy, AcpMcpAttenuationReport, AcpMcpFsDelegation, AcpMcpServerSpec,
     AcpMcpTransportPolicy, AcpNameValue, AttenuatedMcpServer, MAX_MCP_ARGS_PER_SERVER,
     MAX_MCP_ENTRIES_PER_SERVER, MAX_MCP_SERVER_NAME_LEN, MAX_MCP_SERVERS_PER_SESSION,
-    MAX_MCP_VALUE_LEN, RejectedMcpServer, attenuate_mcp_servers,
+    MAX_MCP_VALUE_LEN, RejectedMcpServer, attenuate_mcp_servers, validate_mcp_servers,
 };
 pub use protocol::{
     ACP_CONFIG_MODE_ID, ACP_CONFIG_MODEL_ID, ACP_CONFIG_THINKING_ID, ACP_DEFAULT_MODE_ID,

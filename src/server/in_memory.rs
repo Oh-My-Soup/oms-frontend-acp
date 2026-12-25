@@ -803,6 +803,14 @@ impl AcpSessionBackend for InMemoryAcpBackend {
         })
     }
 
+    async fn validate_session_mcp_servers(&self, mcp_servers: &[Value]) -> Result<(), AcpError> {
+        if mcp_servers.is_empty() {
+            return Ok(());
+        }
+        attenuate_mcp_servers(mcp_servers, &self.session_authority, &self.mcp_policy)?;
+        Ok(())
+    }
+
     async fn configure_session_mcp_servers(
         &self,
         session_id: &str,

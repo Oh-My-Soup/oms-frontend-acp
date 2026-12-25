@@ -148,8 +148,7 @@ pub fn lookup_builtin_slash_command(name: &str) -> Option<&'static BuiltinSlashC
 }
 
 /// Returns `true` when `name` collides with a built-in ACP command, one of its aliases, or a
-/// colon-prefixed name whose prefix would be captured by built-in dispatch (e.g. `model:foo`),
-/// matching `isAcpBuiltinShadowedName` in `acp-builtins.ts`.
+/// colon-prefixed name whose prefix would be captured by built-in dispatch (e.g. `model:foo`).
 pub fn is_reserved_builtin_command(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     if lookup_builtin_slash_command(&lower).is_some() {

@@ -11,6 +11,7 @@ use super::client_channel::AcpClientChannel;
 use crate::{
     commands::AcpSlashCommandOutcome,
     images::DecodedPromptImage,
+    mcp::validate_mcp_servers,
     protocol::{
         AcpAuthMethod, AcpAvailableCommand, AcpClientProfile, AcpError, AcpPromptUsage,
         AcpSessionStateSnapshot, AuthenticateParams, AuthenticateResult, CancelParams,
@@ -88,6 +89,10 @@ pub trait AcpSessionBackend: Send + Sync {
         &self,
         params: ResumeSessionParams,
     ) -> Result<ResumeSessionResult, AcpError> {
+        if !params.mcp_servers.is_empty() {
+            self.validate_session_mcp_servers(&params.mcp_servers)
+                .await?;
+        }
         let loaded = self
             .load_session(LoadSessionParams {
                 session_id: params.session_id.clone(),
@@ -144,13 +149,38 @@ pub trait AcpSessionBackend: Send + Sync {
         })
     }
 
-    /// Configure per-session attenuated `mcpServers` for `session/load` or `session/fork`.
+    /// Validate per-session `mcpServers` BEFORE creating or mutating session state during
+    /// `session/new`, `session/load`, `session/resume`, or `session/fork`.
+    ///
+    /// Fails closed on any non-empty `mcpServers` list by default (`CS-34`) so backends that do
+    /// not implement MCP attenuation reject malformed or unsupported `mcpServers` without leaving
+    /// behind orphaned or mutated sessions.
+    async fn validate_session_mcp_servers(&self, mcp_servers: &[Value]) -> Result<(), AcpError> {
+        if mcp_servers.is_empty() {
+            return Ok(());
+        }
+        validate_mcp_servers(mcp_servers)?;
+        Err(AcpError::InvalidParams(
+            "per-session `mcpServers` configuration is not supported by this backend".to_owned(),
+        ))
+    }
+
+    /// Configure per-session attenuated `mcpServers` for `session/load`, `session/resume`, or
+    /// `session/fork`.
+    ///
+    /// Fails closed on any non-empty `mcpServers` list by default (`CS-34`).
     async fn configure_session_mcp_servers(
         &self,
         _session_id: &str,
-        _mcp_servers: Vec<Value>,
+        mcp_servers: Vec<Value>,
     ) -> Result<(), AcpError> {
-        Ok(())
+        if mcp_servers.is_empty() {
+            return Ok(());
+        }
+        validate_mcp_servers(&mcp_servers)?;
+        Err(AcpError::InvalidParams(
+            "per-session `mcpServers` configuration is not supported by this backend".to_owned(),
+        ))
     }
 
     /// Optional session state snapshot (`modes`, `configOptions`, `availableCommands`) used by

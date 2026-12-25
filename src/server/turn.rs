@@ -7,7 +7,11 @@ use oms_contracts::EngineEvent;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
-use super::{AcpSessionBackend, line_io::send_json_line, run_backend_call, to_outcome};
+use super::{
+    AcpSessionBackend,
+    line_io::send_json_line,
+    rpc::{run_backend_call, to_outcome},
+};
 use crate::{
     commands::{AcpSlashCommandOutcome, parse_slash_command},
     images::{AcpImageLimits, AcpImageUriResolver, decode_prompt_images},
@@ -137,10 +141,12 @@ pub(super) async fn run_turn<B: AcpSessionBackend + 'static>(
         Vec::new()
     };
 
-    // Check ACP slash-command dispatch when the prompt carries no image blocks and begins with `/`.
-    let combined = params.combined_text();
-    if !has_images {
-        if let Some(parsed) = parse_slash_command(&combined) {
+    // Check ACP slash-command dispatch ONLY for pure user text prompts (excluding prompts carrying
+    // Image, Resource, or ResourceLink blocks so untrusted attachments cannot trigger built-in
+    // slash commands; R16).
+    if let Some(pure_text) = params.pure_user_text() {
+        debug_assert!(!has_images);
+        if let Some(parsed) = parse_slash_command(&pure_text) {
             let dispatch_backend = Arc::clone(&backend);
             let dispatch_sid = session_id.clone();
             let outcome = run_backend_call(async move {

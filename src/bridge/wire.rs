@@ -580,6 +580,10 @@ impl<B: AcpSessionBackend + 'static> AcpSessionBackend for LiveAcpBackend<B> {
         self.inner.set_session_config_option(params).await
     }
 
+    async fn validate_session_mcp_servers(&self, mcp_servers: &[Value]) -> Result<(), AcpError> {
+        self.inner.validate_session_mcp_servers(mcp_servers).await
+    }
+
     async fn configure_session_mcp_servers(
         &self,
         session_id: &str,

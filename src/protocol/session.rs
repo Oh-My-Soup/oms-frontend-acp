@@ -41,7 +41,7 @@ pub const ACP_CONFIG_MODEL_ID: &str = "model";
 /// Standard config option ID for reasoning/thinking effort.
 pub const ACP_CONFIG_THINKING_ID: &str = "thinking";
 
-/// Result of parsing CLI arguments for `--acp-terminal-auth` (mirrors `terminal-auth.ts`).
+/// Result of parsing CLI arguments for `--acp-terminal-auth`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcpTerminalAuthArgs {
     pub args: Vec<String>,
@@ -296,12 +296,13 @@ impl AcpClientProfile {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         let elicitation_obj = client_caps.and_then(|caps| caps.get("elicitation"));
+        let is_enabled_capability = |val: &Value| val.is_object() || val.as_bool() == Some(true);
         let form = elicitation_obj
             .and_then(|elicit| elicit.get("form"))
-            .is_some_and(|val| !val.is_null() && val.as_bool() != Some(false));
+            .is_some_and(is_enabled_capability);
         let url = elicitation_obj
             .and_then(|elicit| elicit.get("url"))
-            .is_some_and(|val| !val.is_null() && val.as_bool() != Some(false));
+            .is_some_and(is_enabled_capability);
         Self {
             capabilities,
             auth: AcpAuthCapabilities {

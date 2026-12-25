@@ -5,16 +5,17 @@ mod backend;
 mod client_channel;
 mod in_memory;
 mod line_io;
+mod rpc;
 mod turn;
 
 use std::{collections::BTreeMap, future::Future, sync::Arc};
 
-use serde::{Serialize, de::DeserializeOwned};
+use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufRead, AsyncWrite},
     sync::{mpsc, oneshot},
-    task::{JoinHandle, JoinSet},
+    task::JoinHandle,
 };
 
 pub use self::{
@@ -26,19 +27,23 @@ pub use self::{
 };
 use self::{
     line_io::{Inbound, InboundFrame, parse_inbound, read_message, send_json_line, write_messages},
+    rpc::{
+        extract_optional_mcp_servers, finish_session_bootstrap, join_all, parse_optional_params,
+        parse_params, response, run_backend_call, send_answer, to_outcome,
+    },
     turn::{TurnEndGuard, TurnState, run_turn, send_session_update},
 };
 use crate::{
     images::{AcpImageLimits, AcpImageUriResolver},
+    mcp::validate_mcp_servers,
     protocol::{
         ACP_CONFIG_MODE_ID, ACP_PROTOCOL_VERSION, AcpAgentCapabilities, AcpAuthMethod,
         AcpClientCapabilities, AcpClientProfile, AcpError, AgentInfo, AuthenticateParams,
-        CancelParams, CancelResult, CloseSessionParams, ERR_INTERNAL, ERR_INVALID_PARAMS,
-        ERR_INVALID_REQUEST, ERR_METHOD_NOT_FOUND, ForkSessionParams, InitializeParams,
-        InitializeResult, JSONRPC_VERSION, JsonRpcError, JsonRpcId, JsonRpcRequest,
-        JsonRpcResponse, ListSessionsParams, LoadSessionParams, MAX_ACP_LINE_BYTES,
-        MAX_AUTH_METHODS, NewSessionParams, PromptParams, ResumeSessionParams, SessionUpdate,
-        SetSessionConfigOptionParams, SetSessionModeParams, SteeringParams,
+        CancelParams, CancelResult, CloseSessionParams, ERR_INVALID_REQUEST, ERR_METHOD_NOT_FOUND,
+        ForkSessionParams, InitializeParams, InitializeResult, JSONRPC_VERSION, JsonRpcError,
+        JsonRpcId, JsonRpcRequest, JsonRpcResponse, ListSessionsParams, LoadSessionParams,
+        MAX_ACP_LINE_BYTES, MAX_AUTH_METHODS, NewSessionParams, PromptParams, ResumeSessionParams,
+        SessionUpdate, SetSessionConfigOptionParams, SetSessionModeParams, SteeringParams,
     },
 };
 
@@ -336,12 +341,22 @@ impl<B: AcpSessionBackend> AcpServer<B> {
     {
         self.check_initialized()?;
         let params: NewSessionParams = parse_optional_params(req.params)?;
+        if !params.mcp_servers.is_empty() {
+            validate_mcp_servers(&params.mcp_servers).map_err(|error| error.to_json_rpc_error())?;
+        }
         let backend = Arc::clone(&self.backend);
         let out_tx = out_tx.clone();
         Ok(tokio::spawn(async move {
             let res = run_backend_call({
                 let backend = Arc::clone(&backend);
-                async move { backend.new_session(params).await }
+                async move {
+                    if !params.mcp_servers.is_empty() {
+                        backend
+                            .validate_session_mcp_servers(&params.mcp_servers)
+                            .await?;
+                    }
+                    backend.new_session(params).await
+                }
             })
             .await;
             finish_session_bootstrap(backend, out_tx, req.id, res, |val| val.session_id.clone())
@@ -360,12 +375,18 @@ impl<B: AcpSessionBackend> AcpServer<B> {
         self.check_initialized()?;
         let extra_mcp = extract_optional_mcp_servers(&req.params)?;
         let params: LoadSessionParams = parse_params(req.params)?;
+        if !extra_mcp.is_empty() {
+            validate_mcp_servers(&extra_mcp).map_err(|error| error.to_json_rpc_error())?;
+        }
         let backend = Arc::clone(&self.backend);
         let out_tx = out_tx.clone();
         Ok(tokio::spawn(async move {
             let res = run_backend_call({
                 let backend = Arc::clone(&backend);
                 async move {
+                    if !extra_mcp.is_empty() {
+                        backend.validate_session_mcp_servers(&extra_mcp).await?;
+                    }
                     let loaded = backend.load_session(params).await?;
                     if !extra_mcp.is_empty() {
                         backend
@@ -391,12 +412,22 @@ impl<B: AcpSessionBackend> AcpServer<B> {
     {
         self.check_initialized()?;
         let params: ResumeSessionParams = parse_params(req.params)?;
+        if !params.mcp_servers.is_empty() {
+            validate_mcp_servers(&params.mcp_servers).map_err(|error| error.to_json_rpc_error())?;
+        }
         let backend = Arc::clone(&self.backend);
         let out_tx = out_tx.clone();
         Ok(tokio::spawn(async move {
             let res = run_backend_call({
                 let backend = Arc::clone(&backend);
-                async move { backend.resume_session(params).await }
+                async move {
+                    if !params.mcp_servers.is_empty() {
+                        backend
+                            .validate_session_mcp_servers(&params.mcp_servers)
+                            .await?;
+                    }
+                    backend.resume_session(params).await
+                }
             })
             .await;
             finish_session_bootstrap(backend, out_tx, req.id, res, |val| val.session_id.clone())
@@ -415,17 +446,35 @@ impl<B: AcpSessionBackend> AcpServer<B> {
         self.check_initialized()?;
         let extra_mcp = extract_optional_mcp_servers(&req.params)?;
         let params: ForkSessionParams = parse_params(req.params)?;
+        if !extra_mcp.is_empty() {
+            validate_mcp_servers(&extra_mcp).map_err(|error| error.to_json_rpc_error())?;
+        }
         let backend = Arc::clone(&self.backend);
         let out_tx = out_tx.clone();
         Ok(tokio::spawn(async move {
             let res = run_backend_call({
                 let backend = Arc::clone(&backend);
                 async move {
+                    if !extra_mcp.is_empty() {
+                        backend.validate_session_mcp_servers(&extra_mcp).await?;
+                    }
                     let forked = backend.fork_session(params).await?;
                     if !extra_mcp.is_empty() {
-                        backend
+                        if let Err(error) = backend
                             .configure_session_mcp_servers(&forked.session_id, extra_mcp)
-                            .await?;
+                            .await
+                        {
+                            #[expect(
+                                clippy::let_underscore_must_use,
+                                reason = "best-effort cleanup of orphaned fork when MCP configuration fails"
+                            )]
+                            let _ = backend
+                                .close_session(CloseSessionParams {
+                                    session_id: forked.session_id,
+                                })
+                                .await;
+                            return Err(error);
+                        }
                     }
                     Ok(forked)
                 }
@@ -776,15 +825,10 @@ impl<B: AcpSessionBackend> AcpServer<B> {
             validated_methods.push(method);
         }
 
-        self.client_capabilities = parsed.client_capabilities;
-        self.client_profile = profile.clone();
-        self.advertised_auth_methods.clone_from(&validated_methods);
-        self.initialized = true;
-
-        client_channel.set_client_profile(profile.clone());
         let init_backend = Arc::clone(&self.backend);
+        let init_profile = profile.clone();
         run_backend_call(async move {
-            init_backend.on_initialize(profile).await;
+            init_backend.on_initialize(init_profile).await;
             Ok(())
         })
         .await
@@ -794,193 +838,20 @@ impl<B: AcpSessionBackend> AcpServer<B> {
             protocol_version: ACP_PROTOCOL_VERSION,
             agent_info: self.agent_info.clone(),
             agent_capabilities: self.agent_capabilities.clone(),
-            auth_methods: validated_methods,
+            auth_methods: validated_methods.clone(),
             meta: Some(json!({ "steering": { "supported": true } })),
         };
-        to_outcome(Ok(result))
+        let wire = to_outcome(Ok(result))?;
+
+        // Commit server and client-channel state only after `on_initialize` and response
+        // serialization succeed so a failed or panicking handshake leaves the server fail-closed
+        // (`CS-34`).
+        client_channel.set_client_profile(profile.clone());
+        self.client_capabilities = parsed.client_capabilities;
+        self.client_profile = profile;
+        self.advertised_auth_methods = validated_methods;
+        self.initialized = true;
+
+        Ok(wire)
     }
-}
-
-/// Enrich a `session/new|load|resume|fork` wire response with optional `modes` and `configOptions`,
-/// send the response FIRST, and then emit `available_commands_update` if commands are advertised.
-async fn finish_session_bootstrap<B, T>(
-    backend: Arc<B>,
-    out_tx: mpsc::Sender<String>,
-    req_id: Option<JsonRpcId>,
-    result: Result<T, AcpError>,
-    session_id_of: impl FnOnce(&T) -> String,
-) where
-    B: AcpSessionBackend + 'static,
-    T: Serialize,
-{
-    match result {
-        Ok(value) => {
-            let sid = session_id_of(&value);
-            let snapshot = match run_backend_call({
-                let backend = Arc::clone(&backend);
-                let sid = sid.clone();
-                async move { Ok(backend.session_state_snapshot(&sid).await) }
-            })
-            .await
-            {
-                Ok(snapshot) => snapshot,
-                Err(error) => {
-                    send_answer(&out_tx, req_id, Err(error.to_json_rpc_error())).await;
-                    return;
-                }
-            };
-            let mut outcome = to_outcome(Ok(value));
-            let mut commands = Vec::new();
-            if let Some(snap) = snapshot {
-                if let Ok(Value::Object(ref mut map)) = outcome {
-                    if let Some(modes) = snap.modes {
-                        if !map.contains_key("modes") {
-                            if let Ok(modes_val) = serde_json::to_value(modes) {
-                                map.insert("modes".to_owned(), modes_val);
-                            }
-                        }
-                    }
-                    if !snap.config_options.is_empty() && !map.contains_key("configOptions") {
-                        if let Ok(opts_val) = serde_json::to_value(snap.config_options) {
-                            map.insert("configOptions".to_owned(), opts_val);
-                        }
-                    }
-                }
-                commands = snap.available_commands;
-            }
-            if commands.is_empty() {
-                commands = match run_backend_call({
-                    let backend = Arc::clone(&backend);
-                    let sid = sid.clone();
-                    async move { Ok(backend.available_commands(&sid).await) }
-                })
-                .await
-                {
-                    Ok(cmds) => cmds,
-                    Err(error) => {
-                        send_answer(&out_tx, req_id, Err(error.to_json_rpc_error())).await;
-                        return;
-                    }
-                };
-            }
-
-            // Strictly send the session response BEFORE any `session/update` notification so
-            // clients never observe a notification for an unknown session ID.
-            send_answer(&out_tx, req_id, outcome).await;
-
-            if !commands.is_empty() {
-                #[expect(
-                    clippy::let_underscore_must_use,
-                    reason = "writer closure means the client disconnected right after receiving the response"
-                )]
-                let _ = send_session_update(
-                    &out_tx,
-                    &sid,
-                    SessionUpdate::AvailableCommandsUpdate {
-                        available_commands: commands,
-                    },
-                )
-                .await;
-            }
-        }
-        Err(error) => {
-            send_answer(&out_tx, req_id, Err(error.to_json_rpc_error())).await;
-        }
-    }
-}
-
-fn extract_optional_mcp_servers(params: &Value) -> Result<Vec<Value>, JsonRpcError> {
-    let Some(raw) = params
-        .get("mcpServers")
-        .or_else(|| params.get("mcp_servers"))
-    else {
-        return Ok(Vec::new());
-    };
-    if raw.is_null() {
-        return Ok(Vec::new());
-    }
-    raw.as_array().cloned().ok_or_else(|| JsonRpcError {
-        code: ERR_INVALID_PARAMS,
-        message: "invalid params: `mcpServers` must be an array".to_owned(),
-        data: None,
-    })
-}
-
-async fn join_all(tasks: Vec<JoinHandle<()>>) {
-    for task in tasks {
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "one failed task must not stop the remaining tasks from being joined"
-        )]
-        let _ = task.await;
-    }
-}
-
-fn response(id: JsonRpcId, outcome: Result<Value, JsonRpcError>) -> JsonRpcResponse {
-    match outcome {
-        Ok(result) => JsonRpcResponse::ok(id, result),
-        Err(error) => JsonRpcResponse::err(id, error),
-    }
-}
-
-/// Answer the request `id`. A notification has none and gets no answer.
-async fn send_answer(
-    out_tx: &mpsc::Sender<String>,
-    id: Option<JsonRpcId>,
-    outcome: Result<Value, JsonRpcError>,
-) {
-    if let Some(id) = id {
-        #[expect(
-            clippy::let_underscore_must_use,
-            reason = "the send fails only when the writer task has stopped, so no response can be delivered"
-        )]
-        let _ = send_json_line(out_tx, &response(id, outcome)).await;
-    }
-}
-
-/// Run a backend call in its own task, so that a panic becomes an error response instead of
-/// leaving the client waiting for a reply that never comes.
-///
-/// Dropping the returned future aborts the call.
-async fn run_backend_call<T, F>(call: F) -> Result<T, AcpError>
-where
-    T: Send + 'static,
-    F: Future<Output = Result<T, AcpError>> + Send + 'static,
-{
-    let mut calls = JoinSet::new();
-    calls.spawn(call);
-    match calls.join_next().await {
-        Some(Ok(outcome)) => outcome,
-        // The panic message can hold request data, so it stays on stderr.
-        Some(Err(_)) | None => Err(AcpError::Rpc {
-            code: ERR_INTERNAL,
-            message: "the agent stopped working on this request because of an internal error"
-                .to_owned(),
-        }),
-    }
-}
-
-fn parse_params<T: DeserializeOwned>(params: Value) -> Result<T, JsonRpcError> {
-    serde_json::from_value(params).map_err(|error| JsonRpcError {
-        code: ERR_INVALID_PARAMS,
-        message: format!("invalid params: {error}"),
-        data: None,
-    })
-}
-
-fn parse_optional_params<T: DeserializeOwned + Default>(params: Value) -> Result<T, JsonRpcError> {
-    if params.is_null() {
-        Ok(T::default())
-    } else {
-        parse_params(params)
-    }
-}
-
-fn to_outcome<T: Serialize>(result: Result<T, AcpError>) -> Result<Value, JsonRpcError> {
-    result
-        .and_then(|value| {
-            serde_json::to_value(value)
-                .map_err(|error| AcpError::Io(format!("serialization error: {error}")))
-        })
-        .map_err(|error| error.to_json_rpc_error())
 }

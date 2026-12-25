@@ -304,6 +304,72 @@ pub struct AcpMcpAttenuationReport {
     pub rejected: Vec<RejectedMcpServer>,
 }
 
+/// Structurally validate a raw `mcpServers` JSON array without applying session-specific
+/// authority attenuation (`CS-34`, `CS-37`).
+///
+/// Enforces [`MAX_MCP_SERVERS_PER_SESSION`], valid transport tags (`stdio`, `http`, `sse`),
+/// unique validated server names, bounded commands/args, and valid env/header entries.
+pub fn validate_mcp_servers(raw_servers: &[Value]) -> Result<(), AcpError> {
+    parse_and_validate_mcp_specs(raw_servers, MAX_MCP_SERVERS_PER_SESSION).map(|_| ())
+}
+
+fn parse_and_validate_mcp_specs(
+    raw_servers: &[Value],
+    limit: usize,
+) -> Result<Vec<AcpMcpServerSpec>, AcpError> {
+    if raw_servers.len() > limit {
+        return Err(AcpError::InvalidParams(format!(
+            "mcpServers count {} exceeds per-session limit {limit}",
+            raw_servers.len()
+        )));
+    }
+
+    let mut seen_names = BTreeSet::new();
+    let mut specs = Vec::with_capacity(raw_servers.len());
+
+    for raw in raw_servers {
+        let spec = AcpMcpServerSpec::from_wire_value(raw)?;
+        validate_server_name(spec.name())?;
+        if !seen_names.insert(spec.name().to_owned()) {
+            return Err(AcpError::InvalidParams(format!(
+                "duplicate MCP server name `{}`",
+                spec.name()
+            )));
+        }
+        validate_mcp_server_spec_fields(&spec)?;
+        specs.push(spec);
+    }
+
+    Ok(specs)
+}
+
+fn validate_mcp_server_spec_fields(spec: &AcpMcpServerSpec) -> Result<(), AcpError> {
+    match spec {
+        AcpMcpServerSpec::Stdio {
+            name,
+            command,
+            args,
+            env,
+        } => {
+            validate_bounded_text("command", command)?;
+            if args.len() > MAX_MCP_ARGS_PER_SERVER {
+                return Err(AcpError::InvalidParams(format!(
+                    "MCP server `{name}` exceeds max args ({MAX_MCP_ARGS_PER_SERVER})"
+                )));
+            }
+            for arg in args {
+                validate_bounded_text("arg", arg)?;
+            }
+            validate_env_entries(name, env)?;
+        }
+        AcpMcpServerSpec::Http { name, headers, .. }
+        | AcpMcpServerSpec::Sse { name, headers, .. } => {
+            validate_header_entries(name, headers)?;
+        }
+    }
+    Ok(())
+}
+
 /// Parse, validate, and attenuate a session's `mcpServers` launch list against `session_authority`
 /// (`G_session`) via [`oms_kernel::delegate_capabilities`] (`G_mcp ⊆ G_session`).
 ///
@@ -317,26 +383,10 @@ pub fn attenuate_mcp_servers(
     policy: &AcpMcpAttenuationPolicy,
 ) -> Result<AcpMcpAttenuationReport, AcpError> {
     let limit = policy.max_servers.min(MAX_MCP_SERVERS_PER_SESSION);
-    if raw_servers.len() > limit {
-        return Err(AcpError::InvalidParams(format!(
-            "mcpServers count {} exceeds per-session limit {limit}",
-            raw_servers.len()
-        )));
-    }
-
-    let mut seen_names = BTreeSet::new();
+    let specs = parse_and_validate_mcp_specs(raw_servers, limit)?;
     let mut report = AcpMcpAttenuationReport::default();
 
-    for raw in raw_servers {
-        let spec = AcpMcpServerSpec::from_wire_value(raw)?;
-        validate_server_name(spec.name())?;
-        if !seen_names.insert(spec.name().to_owned()) {
-            return Err(AcpError::InvalidParams(format!(
-                "duplicate MCP server name `{}`",
-                spec.name()
-            )));
-        }
-
+    for spec in specs {
         if let Some(allowed) = &policy.allowed_server_names {
             if !allowed.contains(spec.name()) {
                 report.rejected.push(RejectedMcpServer {
@@ -347,7 +397,7 @@ pub fn attenuate_mcp_servers(
             }
         }
 
-        match attenuate_single_server(spec, session_authority, policy)? {
+        match attenuate_single_server(spec, session_authority, policy) {
             Ok(attenuated) => report.accepted.push(attenuated),
             Err(rejected) => report.rejected.push(rejected),
         }
@@ -360,7 +410,7 @@ fn attenuate_single_server(
     spec: AcpMcpServerSpec,
     session_authority: &CapabilitySet,
     policy: &AcpMcpAttenuationPolicy,
-) -> Result<Result<AttenuatedMcpServer, RejectedMcpServer>, AcpError> {
+) -> Result<AttenuatedMcpServer, RejectedMcpServer> {
     let server_name = spec.name().to_owned();
     let mut stripped_env_vars = Vec::new();
     let (sanitized_spec, requested_flags) = match spec {
@@ -370,31 +420,20 @@ fn attenuate_single_server(
             args,
             env,
         } => {
-            validate_bounded_text("command", &command)?;
-            if args.len() > MAX_MCP_ARGS_PER_SERVER {
-                return Err(AcpError::InvalidParams(format!(
-                    "MCP server `{name}` exceeds max args ({MAX_MCP_ARGS_PER_SERVER})"
-                )));
-            }
-            for arg in &args {
-                validate_bounded_text("arg", arg)?;
-            }
-            validate_env_entries(&name, &env)?;
-
             if !policy.transports.stdio {
-                return Ok(Err(RejectedMcpServer {
+                return Err(RejectedMcpServer {
                     name,
                     reason: "stdio MCP transport disabled by session policy".to_owned(),
-                }));
+                });
             }
             if let Some(allowed_cmds) = &policy.allowed_stdio_commands {
                 if !allowed_cmds.contains(&command) {
-                    return Ok(Err(RejectedMcpServer {
+                    return Err(RejectedMcpServer {
                         name,
                         reason: format!(
                             "stdio command `{command}` is not permitted by session allow-list"
                         ),
-                    }));
+                    });
                 }
             }
 
@@ -429,15 +468,14 @@ fn attenuate_single_server(
             )
         }
         AcpMcpServerSpec::Http { name, url, headers } => {
-            validate_header_entries(&name, &headers)?;
             if !policy.transports.http {
-                return Ok(Err(RejectedMcpServer {
+                return Err(RejectedMcpServer {
                     name,
                     reason: "http MCP transport disabled by session policy".to_owned(),
-                }));
+                });
             }
             if let Err(reason) = validate_mcp_url(&url, policy) {
-                return Ok(Err(RejectedMcpServer { name, reason }));
+                return Err(RejectedMcpServer { name, reason });
             }
             let flags = CapFlags {
                 network_connect: true,
@@ -446,15 +484,14 @@ fn attenuate_single_server(
             (AcpMcpServerSpec::Http { name, url, headers }, flags)
         }
         AcpMcpServerSpec::Sse { name, url, headers } => {
-            validate_header_entries(&name, &headers)?;
             if !policy.transports.sse {
-                return Ok(Err(RejectedMcpServer {
+                return Err(RejectedMcpServer {
                     name,
                     reason: "sse MCP transport disabled by session policy".to_owned(),
-                }));
+                });
             }
             if let Err(reason) = validate_mcp_url(&url, policy) {
-                return Ok(Err(RejectedMcpServer { name, reason }));
+                return Err(RejectedMcpServer { name, reason });
             }
             let flags = CapFlags {
                 network_connect: true,
@@ -466,10 +503,10 @@ fn attenuate_single_server(
 
     // Fail closed when the session holds no resource scope (matching `AcpClientBridge`).
     if matches!(session_authority.resource_scope, ResourceScope::Empty) {
-        return Ok(Err(RejectedMcpServer {
+        return Err(RejectedMcpServer {
             name: server_name,
             reason: "session authority has empty resource scope (fail-closed)".to_owned(),
-        }));
+        });
     }
 
     // Never delegate secret_use or transitive delegate to MCP servers; narrow scope strictly to session.
@@ -482,10 +519,10 @@ fn attenuate_single_server(
     let effective_capabilities = match delegate_capabilities(session_authority, &requested) {
         Ok(delegated) => delegated,
         Err(error) => {
-            return Ok(Err(RejectedMcpServer {
+            return Err(RejectedMcpServer {
                 name: server_name,
                 reason: format!("session authority denied MCP delegation ({error:?})"),
-            }));
+            });
         }
     };
     debug_assert!(effective_capabilities.subset_of(session_authority));
@@ -496,11 +533,11 @@ fn attenuate_single_server(
         ResourceScope::Empty
     ));
 
-    Ok(Ok(AttenuatedMcpServer {
+    Ok(AttenuatedMcpServer {
         spec: sanitized_spec,
         effective_capabilities,
         stripped_env_vars,
-    }))
+    })
 }
 
 fn validate_server_name(name: &str) -> Result<(), AcpError> {

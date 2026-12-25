@@ -26,6 +26,14 @@ impl InMemoryAcpBackend {
         let Some(spec) = lookup_builtin_slash_command(command) else {
             return Ok(AcpSlashCommandOutcome::NotHandled);
         };
+        if matches!(spec.name, "help" | "commands" | "usage" | "clear-approvals")
+            && !args.is_empty()
+        {
+            return Err(AcpError::InvalidParams(format!(
+                "ACP slash command `/{}` does not accept arguments",
+                spec.name
+            )));
+        }
         let (target_key, _, _) = self.resolve_target_key(session_id)?;
         let mut guard = self.state.lock().await;
         let rec = guard
