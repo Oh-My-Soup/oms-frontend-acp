@@ -26,16 +26,17 @@ use oms_contracts::{
 };
 use oms_frontend_acp::{
     ACP_SESSION_HANDLES_FILENAME, ACP_TERMINAL_AUTH_FLAG, AcpAuthMethod, AcpAvailableCommand,
-    AcpBridgeError, AcpCostTelemetry, AcpElicitationOutcome, AcpElicitationProperty,
-    AcpElicitationRequest, AcpElicitationSchema, AcpEmbeddedResource, AcpError, AcpFormElicitor,
-    AcpImageLimits, AcpImageUriResolver, AcpMcpAttenuationPolicy, AcpMcpFsDelegation,
-    AcpMcpServerSpec, AcpMcpTransportPolicy, AcpNameValue, AcpPermissionPolicy, AcpPromptContent,
-    AcpPromptUsage, AcpServer, AcpSessionApprovalMemory, AcpSessionBackend, AcpSessionHandleStore,
-    AcpSessionStateSnapshot, CancelParams, CancelResult, ConfinedWorkspaceImageResolver,
-    ForkSessionParams, ForkSessionResult, InMemoryAcpBackend, LiveAcpBackend, LoadSessionParams,
-    LoadSessionResult, MAX_HANDLE_STORE_FILE_BYTES, MAX_REMEMBERED_ACP_APPROVALS,
-    MAX_REMEMBERED_ACP_BRANCHES, NewSessionParams, NewSessionResult, PromptParams, PromptResult,
-    RememberedAcpApproval, SteeringParams, SteeringResult, attenuate_mcp_servers,
+    AcpBridgeError, AcpClientCapabilities, AcpClientChannel, AcpClientProfile, AcpCostTelemetry,
+    AcpElicitationOutcome, AcpElicitationProperty, AcpElicitationRequest, AcpElicitationSchema,
+    AcpEmbeddedResource, AcpError, AcpFormElicitor, AcpImageLimits, AcpImageUriResolver,
+    AcpMcpAttenuationPolicy, AcpMcpFsDelegation, AcpMcpServerSpec, AcpMcpTransportPolicy,
+    AcpNameValue, AcpPermissionPolicy, AcpPromptContent, AcpPromptUsage, AcpServer,
+    AcpSessionApprovalMemory, AcpSessionBackend, AcpSessionHandleStore, AcpSessionStateSnapshot,
+    CancelParams, CancelResult, ConfinedWorkspaceImageResolver, ForkSessionParams,
+    ForkSessionResult, InMemoryAcpBackend, LiveAcpBackend, LoadSessionParams, LoadSessionResult,
+    MAX_HANDLE_STORE_FILE_BYTES, MAX_REMEMBERED_ACP_APPROVALS, MAX_REMEMBERED_ACP_BRANCHES,
+    NewSessionParams, NewSessionResult, PromptParams, PromptResult, RememberedAcpApproval,
+    ResumeSessionParams, SteeringParams, SteeringResult, attenuate_mcp_servers,
     decode_bounded_base64, decode_prompt_images, elicitation_to_host_ui_response,
     parse_elicitation_response, prepare_terminal_auth_args, validate_env_var_name,
 };
@@ -67,6 +68,24 @@ impl TempDirGuard {
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn path_to_file_uri(path: &std::path::Path) -> String {
+    let text = path.to_string_lossy().replace('\\', "/");
+    if text.starts_with('/') {
+        format!("file://{text}")
+    } else {
+        format!("file:///{text}")
+    }
+}
+
+fn path_to_localhost_file_uri(path: &std::path::Path) -> String {
+    let text = path.to_string_lossy().replace('\\', "/");
+    if text.starts_with('/') {
+        format!("file://localhost{text}")
+    } else {
+        format!("file://localhost/{text}")
     }
 }
 
@@ -1331,7 +1350,7 @@ async fn prompt_capabilities_image_decodes_base64_uris_and_rejects_oversized_or_
     // "hello" -> "aGVsbG8=", "cat" -> "Y2F0"
     let blob_digest = ContentDigest::sha256_of(b"stored-image");
     let blob_ref = BlobRef::from_sha256_digest(&blob_digest);
-    let file_uri = format!("file://{}", confined_img.display());
+    let file_uri = path_to_file_uri(&confined_img);
 
     send_rpc(
         &mut client_w,
@@ -1389,7 +1408,7 @@ async fn prompt_capabilities_image_decodes_base64_uris_and_rejects_oversized_or_
             "method": "session/prompt",
             "params": {
                 "sessionId": sid,
-                "prompt": [{ "type": "image", "uri": format!("file://{}", confined_img.display()) }]
+                "prompt": [{ "type": "image", "uri": path_to_file_uri(&confined_img) }]
             }
         }),
     )
@@ -1956,9 +1975,7 @@ async fn default_backend_auth_methods_and_authenticate_fail_closed() {
 
     let backend = Arc::new(MinimalBackend);
     assert_eq!(
-        backend
-            .auth_methods(&oms_frontend_acp::AcpClientProfile::default())
-            .await,
+        backend.auth_methods(&AcpClientProfile::default()).await,
         Vec::new()
     );
     let direct_auth = backend
@@ -2448,11 +2465,12 @@ async fn image_decoding_handles_large_data_uris_single_resolver_call_unc_rejecti
         std::os::unix::fs::symlink(&outside_png, &escape_link).unwrap();
         assert!(
             resolver
-                .resolve_image_uri(&format!("file://{}", escape_link.display()), 1024)
+                .resolve_image_uri(&path_to_file_uri(&escape_link), 1024)
                 .is_err(),
             "symlink escaping workspace must be refused by ConfinedRoot"
         );
     }
+    drop(resolver);
 
     // 4. Unified empty-text embedded resource image predicate across combined_text / decode / has_image_blocks.
     let empty_text_img = AcpEmbeddedResource {
@@ -3001,4 +3019,1060 @@ fn approval_memory_prunes_stale_epochs_bounds_branches_and_elicitation_validates
         contains_secret_field: false,
     };
     assert!(bad_req_field.validate().is_err());
+}
+
+#[tokio::test]
+async fn slash_command_dispatch_ignores_resource_resource_link_and_image_attachments() {
+    let backend = Arc::new(InMemoryAcpBackend::new().with_bootstrap_commands(true));
+    let mut server = AcpServer::new(Arc::clone(&backend));
+    let (mut client_w, server_r) = tokio::io::duplex(64 * 1024);
+    let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+    let mut client_r = BufReader::new(client_r);
+    let serving = tokio::spawn(async move {
+        server
+            .serve(BufReader::new(server_r), server_w)
+            .await
+            .unwrap();
+    });
+
+    send_rpc(
+        &mut client_w,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+    )
+    .await;
+    let _ = read_rpc(&mut client_r).await;
+
+    send_rpc(
+        &mut client_w,
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {} }),
+    )
+    .await;
+    let new_resp = read_rpc(&mut client_r).await;
+    let sid = new_resp["result"]["sessionId"].as_str().unwrap().to_owned();
+    assert_eq!(sid, "session:1");
+    // Drain bootstrap `available_commands_update`.
+    let _ = read_rpc(&mut client_r).await;
+
+    // Switch session to `plan` mode so we can verify untrusted resources cannot reset it.
+    send_rpc(
+        &mut client_w,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "session/set_mode",
+            "params": { "sessionId": sid, "modeId": "plan" }
+        }),
+    )
+    .await;
+    let (_mode_notifs, mode_resp) = read_until_response(&mut client_r, json!(3)).await;
+    assert_eq!(mode_resp["result"]["currentModeId"], json!("plan"));
+
+    // Seed a remembered `reject_always` hard denial on session 1.
+    let deny_req = make_approval_req("appr-hard-deny", 1, 1, 1, ApprovalSeverity::Medium, vec![]);
+    assert!(backend.wiring().approval_memory().remember_deny(&deny_req));
+    assert_eq!(
+        backend.wiring().approval_memory().lookup(&deny_req),
+        Some(RememberedAcpApproval::Denied)
+    );
+
+    // Every prompt containing Resource, ResourceLink, or Image blocks must bypass slash-command
+    // dispatch completely and run as a normal turn without mutating approvals, mode, or prompt.
+    let attachment_prompts = [
+        // Nested resource starting with `/clear-approvals` before user text.
+        (
+            10,
+            json!([
+                {
+                    "type": "resource",
+                    "resource": {
+                        "uri": "file:///untrusted.txt",
+                        "text": "/clear-approvals\nuntrusted file line"
+                    }
+                },
+                { "type": "text", "text": "Summarize this file" }
+            ]),
+        ),
+        // Standalone flat resource with `/clear-approvals`.
+        (
+            11,
+            json!([{ "type": "resource", "uri": "file:///doc.txt", "text": "/clear-approvals" }]),
+        ),
+        // Standalone nested resource with `/mode default`.
+        (
+            12,
+            json!([{
+                "type": "resource",
+                "resource": { "uri": "file:///mode.txt", "text": "/mode default" }
+            }]),
+        ),
+        // Resource starting with `/compact` before user text.
+        (
+            13,
+            json!([
+                { "type": "resource", "uri": "file:///c.txt", "text": "/compact injected" },
+                { "type": "text", "text": "Review code" }
+            ]),
+        ),
+        // Resource starting with `/commands`, `/help`, `/usage`.
+        (
+            14,
+            json!([{ "type": "resource", "uri": "file:///cmd.txt", "text": "/commands" }]),
+        ),
+        (
+            15,
+            json!([{ "type": "resource", "uri": "file:///help.txt", "text": "/help" }]),
+        ),
+        (
+            16,
+            json!([{ "type": "resource", "uri": "file:///usage.txt", "text": "/usage" }]),
+        ),
+        // ResourceLink carrying `/clear-approvals` in URI or title.
+        (
+            17,
+            json!([{ "type": "resource_link", "uri": "/clear-approvals" }]),
+        ),
+        (
+            18,
+            json!([{
+                "type": "resource_link",
+                "uri": "file:///note.txt",
+                "title": "/clear-approvals"
+            }]),
+        ),
+        // Image block combined with `/clear-approvals` text block.
+        (
+            19,
+            json!([
+                { "type": "image", "data": "Y2F0", "mimeType": "image/png" },
+                { "type": "text", "text": "/clear-approvals" }
+            ]),
+        ),
+        // User text `/clear-approvals` accompanied by a trailing resource block.
+        (
+            20,
+            json!([
+                { "type": "text", "text": "/clear-approvals" },
+                { "type": "resource", "uri": "file:///ctx.txt", "text": "context" }
+            ]),
+        ),
+    ];
+
+    for (req_id, blocks) in attachment_prompts {
+        send_rpc(
+            &mut client_w,
+            json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "session/prompt",
+                "params": { "sessionId": sid, "prompt": blocks }
+            }),
+        )
+        .await;
+        let (updates, resp) = read_until_response(&mut client_r, json!(req_id)).await;
+        assert_eq!(
+            resp["result"]["stopReason"],
+            json!("end_turn"),
+            "req_id={req_id}: {resp}"
+        );
+        assert!(
+            resp["result"]["runId"].as_u64().unwrap() > 0,
+            "prompt with attachments must run as a normal turn, not slash command: req_id={req_id}"
+        );
+        assert!(
+            !updates.iter().any(|item| {
+                matches!(
+                    item["params"]["update"]["sessionUpdate"].as_str(),
+                    Some("available_commands_update" | "current_mode_update")
+                )
+            }),
+            "attachment prompt must not emit slash-command updates: req_id={req_id}"
+        );
+        assert!(
+            !updates.iter().any(|item| {
+                item["params"]["update"]["content"]["text"]
+                    .as_str()
+                    .is_some_and(|text| {
+                        text.contains("Cleared ") || text.contains("Compact conversation context:")
+                    })
+            }),
+            "attachment prompt must not execute slash command output: req_id={req_id}"
+        );
+        // Remembered hard denial must remain intact after every attachment prompt.
+        assert_eq!(
+            backend.wiring().approval_memory().lookup(&deny_req),
+            Some(RememberedAcpApproval::Denied),
+            "remembered hard denial must survive attachment prompt req_id={req_id}"
+        );
+    }
+
+    // Verify mode is still `plan` (untouched by `/mode default` resource).
+    send_rpc(
+        &mut client_w,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "session/prompt",
+            "params": { "sessionId": sid, "text": "/mode" }
+        }),
+    )
+    .await;
+    let (mode_check_updates, _) = read_until_response(&mut client_r, json!(21)).await;
+    assert!(mode_check_updates.iter().any(|item| {
+        item["params"]["update"]["content"]["text"] == json!("Current mode: plan")
+    }));
+
+    // Pure user text `/clear-approvals` (no attachments, no args) still works cleanly.
+    send_rpc(
+        &mut client_w,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "session/prompt",
+            "params": { "sessionId": sid, "prompt": [{ "type": "text", "text": "/clear-approvals" }] }
+        }),
+    )
+    .await;
+    let (_clear_updates, clear_resp) = read_until_response(&mut client_r, json!(22)).await;
+    assert_eq!(clear_resp["result"]["stopReason"], json!("end_turn"));
+    assert_eq!(clear_resp["result"]["runId"], json!(0));
+    assert_eq!(backend.wiring().approval_memory().lookup(&deny_req), None);
+
+    drop(client_w);
+    serving.await.unwrap();
+}
+
+#[tokio::test]
+async fn zero_argument_builtin_slash_commands_reject_trailing_and_multiline_text() {
+    let backend = Arc::new(InMemoryAcpBackend::new());
+    let mut server = AcpServer::new(Arc::clone(&backend));
+    let (mut client_w, server_r) = tokio::io::duplex(64 * 1024);
+    let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+    let mut client_r = BufReader::new(client_r);
+    let serving = tokio::spawn(async move {
+        server
+            .serve(BufReader::new(server_r), server_w)
+            .await
+            .unwrap();
+    });
+
+    send_rpc(
+        &mut client_w,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+    )
+    .await;
+    let _ = read_rpc(&mut client_r).await;
+
+    send_rpc(
+        &mut client_w,
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "session/new", "params": {} }),
+    )
+    .await;
+    let sid = read_rpc(&mut client_r).await["result"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Seed a remembered hard denial to verify failed `/clear-approvals` never wipes it.
+    let deny_req = make_approval_req("appr-keep-deny", 1, 1, 1, ApprovalSeverity::Medium, vec![]);
+    assert!(backend.wiring().approval_memory().remember_deny(&deny_req));
+
+    for (req_id, params) in [
+        (
+            10,
+            json!({ "sessionId": sid, "text": "/clear-approvals\nplease explain this" }),
+        ),
+        (
+            11,
+            json!({ "sessionId": sid, "text": "/clear-approvals extra" }),
+        ),
+        (
+            12,
+            json!({ "sessionId": sid, "text": "/clear-approvals:extra" }),
+        ),
+        (
+            13,
+            json!({
+                "sessionId": sid,
+                "prompt": [
+                    { "type": "text", "text": "/clear-approvals" },
+                    { "type": "text", "text": "follow-up line" }
+                ]
+            }),
+        ),
+        (14, json!({ "sessionId": sid, "text": "/help\nextra line" })),
+        (15, json!({ "sessionId": sid, "text": "/?\nextra line" })),
+        (
+            16,
+            json!({ "sessionId": sid, "text": "/commands\nextra line" }),
+        ),
+        (17, json!({ "sessionId": sid, "text": "/usage trailing" })),
+    ] {
+        send_rpc(
+            &mut client_w,
+            json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "session/prompt",
+                "params": params
+            }),
+        )
+        .await;
+        let err = read_rpc(&mut client_r).await;
+        assert_eq!(
+            err["error"]["code"],
+            json!(oms_frontend_acp::protocol::ERR_INVALID_PARAMS),
+            "req_id={req_id}: {err}"
+        );
+        assert_eq!(
+            backend.wiring().approval_memory().lookup(&deny_req),
+            Some(RememberedAcpApproval::Denied),
+            "hard denial must remain intact after rejected req_id={req_id}"
+        );
+    }
+
+    // Bare zero-argument built-ins (with optional surrounding whitespace) continue to succeed.
+    for (req_id, cmd) in [
+        (20, "/help"),
+        (21, "  /?  \n"),
+        (22, "/commands"),
+        (23, "/usage"),
+        (24, "/clear-approvals"),
+    ] {
+        send_rpc(
+            &mut client_w,
+            json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "session/prompt",
+                "params": { "sessionId": sid, "text": cmd }
+            }),
+        )
+        .await;
+        let (_updates, resp) = read_until_response(&mut client_r, json!(req_id)).await;
+        assert_eq!(resp["result"]["stopReason"], json!("end_turn"), "{cmd}");
+    }
+    assert_eq!(backend.wiring().approval_memory().lookup(&deny_req), None);
+
+    drop(client_w);
+    serving.await.unwrap();
+}
+
+#[tokio::test]
+async fn panicking_on_initialize_keeps_server_uninitialized_and_leaves_profile_unchanged() {
+    struct PanickingInitBackend {
+        fail_first_init: AtomicBool,
+        channel: std::sync::Mutex<Option<Arc<AcpClientChannel>>>,
+    }
+
+    #[async_trait]
+    impl AcpSessionBackend for PanickingInitBackend {
+        async fn attach_client_channel(&self, channel: Arc<AcpClientChannel>) {
+            *self.channel.lock().unwrap() = Some(channel);
+        }
+
+        async fn auth_methods(&self, profile: &AcpClientProfile) -> Vec<AcpAuthMethod> {
+            AcpAuthMethod::defaults(profile.auth.terminal)
+        }
+
+        async fn authenticate(
+            &self,
+            params: oms_frontend_acp::AuthenticateParams,
+        ) -> Result<oms_frontend_acp::AuthenticateResult, AcpError> {
+            Ok(oms_frontend_acp::AuthenticateResult {
+                authenticated: true,
+                method_id: params.method_id,
+                method_type: None,
+            })
+        }
+
+        async fn on_initialize(&self, _profile: AcpClientProfile) {
+            assert!(
+                !self.fail_first_init.swap(false, Ordering::SeqCst),
+                "sensitive-init-panic-detail"
+            );
+        }
+
+        async fn new_session(
+            &self,
+            _params: NewSessionParams,
+        ) -> Result<NewSessionResult, AcpError> {
+            Ok(NewSessionResult {
+                session_id: "sess-1".to_owned(),
+                branch_id: 1,
+                lease_epoch: 1,
+            })
+        }
+
+        async fn load_session(
+            &self,
+            params: LoadSessionParams,
+        ) -> Result<LoadSessionResult, AcpError> {
+            Ok(LoadSessionResult {
+                session_id: params.session_id,
+                branch_id: 1,
+                lease_epoch: 1,
+                loaded: true,
+            })
+        }
+
+        async fn fork_session(
+            &self,
+            params: ForkSessionParams,
+        ) -> Result<ForkSessionResult, AcpError> {
+            Ok(ForkSessionResult {
+                session_id: "sess-2".to_owned(),
+                parent_session_id: params.session_id,
+                branch_id: 2,
+                lease_epoch: 1,
+            })
+        }
+
+        async fn prompt(
+            &self,
+            _params: PromptParams,
+            _event_tx: tokio::sync::mpsc::Sender<oms_contracts::EngineEvent>,
+        ) -> Result<PromptResult, AcpError> {
+            Ok(PromptResult {
+                stop_reason: "end_turn".to_owned(),
+                run_id: 1,
+                turn_id: 1,
+            })
+        }
+
+        async fn steer(&self, params: SteeringParams) -> Result<SteeringResult, AcpError> {
+            Ok(SteeringResult {
+                accepted: true,
+                session_id: params.session_id,
+                run_id: 1,
+            })
+        }
+
+        async fn cancel(&self, params: CancelParams) -> Result<CancelResult, AcpError> {
+            Ok(CancelResult {
+                cancelled: true,
+                session_id: params.session_id,
+            })
+        }
+    }
+
+    let backend = Arc::new(PanickingInitBackend {
+        fail_first_init: AtomicBool::new(true),
+        channel: std::sync::Mutex::new(None),
+    });
+    let mut server = AcpServer::new(Arc::clone(&backend));
+    let (mut client_w, server_r) = tokio::io::duplex(64 * 1024);
+    let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+    let mut client_r = BufReader::new(client_r);
+    let serving = tokio::spawn(async move {
+        server
+            .serve(BufReader::new(server_r), server_w)
+            .await
+            .unwrap();
+        (
+            server.client_capabilities().clone(),
+            server.client_profile().clone(),
+            server.advertised_auth_methods().to_vec(),
+        )
+    });
+
+    // First initialize panics in `on_initialize` -> returns ERR_INTERNAL with no panic leak.
+    send_rpc(
+        &mut client_w,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": 1,
+                "clientCapabilities": {
+                    "fs": { "readTextFile": true, "writeTextFile": true },
+                    "terminal": true,
+                    "auth": { "terminal": true },
+                    "elicitation": { "form": {}, "url": true }
+                }
+            }
+        }),
+    )
+    .await;
+    let init_err = read_rpc(&mut client_r).await;
+    assert_eq!(
+        init_err["error"]["code"],
+        json!(oms_frontend_acp::protocol::ERR_INTERNAL)
+    );
+    assert!(!init_err.to_string().contains("sensitive-init-panic-detail"));
+
+    // Client channel profile must remain default (unmutated) after failed initialize.
+    let channel_profile_after_fail = backend
+        .channel
+        .lock()
+        .unwrap()
+        .as_ref()
+        .expect("channel attached")
+        .client_profile();
+    assert_eq!(channel_profile_after_fail, AcpClientProfile::default());
+
+    // Subsequent methods MUST fail closed with ERR_INVALID_REQUEST (NotInitialized).
+    for (req_id, method, params) in [
+        (2, "session/new", json!({})),
+        (3, "authenticate", json!({ "methodId": "terminal" })),
+        (4, "session/list", json!({})),
+    ] {
+        send_rpc(
+            &mut client_w,
+            json!({ "jsonrpc": "2.0", "id": req_id, "method": method, "params": params }),
+        )
+        .await;
+        let err = read_rpc(&mut client_r).await;
+        assert_eq!(
+            err["error"]["code"],
+            json!(oms_frontend_acp::protocol::ERR_INVALID_REQUEST),
+            "{method}: {err}"
+        );
+    }
+
+    // Retry initialize with minimal capabilities -> succeeds and commits ONLY the new state.
+    send_rpc(
+        &mut client_w,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": 1,
+                "clientCapabilities": {
+                    "fs": { "readTextFile": true, "writeTextFile": false },
+                    "terminal": false
+                }
+            }
+        }),
+    )
+    .await;
+    let init_ok = read_rpc(&mut client_r).await;
+    assert!(init_ok["result"].is_object(), "{init_ok}");
+
+    // Terminal auth from the failed attempt must NOT be advertised or accepted.
+    send_rpc(
+        &mut client_w,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "authenticate",
+            "params": { "methodId": "terminal" }
+        }),
+    )
+    .await;
+    let term_err = read_rpc(&mut client_r).await;
+    assert_eq!(
+        term_err["error"]["code"],
+        json!(oms_frontend_acp::protocol::ERR_INVALID_PARAMS)
+    );
+
+    send_rpc(
+        &mut client_w,
+        json!({ "jsonrpc": "2.0", "id": 7, "method": "session/new", "params": {} }),
+    )
+    .await;
+    let new_ok = read_rpc(&mut client_r).await;
+    assert_eq!(new_ok["result"]["sessionId"], json!("sess-1"));
+
+    drop(client_w);
+    let (caps, profile, auth_methods) = serving.await.unwrap();
+    assert!(caps.fs.read_text_file);
+    assert!(!caps.fs.write_text_file);
+    assert!(!caps.terminal);
+    assert!(!profile.auth.terminal);
+    assert!(!profile.elicitation.form);
+    assert!(!profile.elicitation.url);
+    assert!(!auth_methods.iter().any(|method| method.id() == "terminal"));
+}
+
+#[tokio::test]
+async fn invalid_mcp_servers_on_load_and_fork_leave_session_state_unmutated_and_create_no_orphan() {
+    let session_authority = CapabilitySet {
+        flags: CapFlags {
+            process_spawn: true,
+            network_connect: true,
+            fs_read: true,
+            delegate: true,
+            ..CapFlags::empty()
+        },
+        resource_scope: ResourceScope::Single(3),
+        secret_scope: ResourceScope::Empty,
+    };
+    let policy = AcpMcpAttenuationPolicy {
+        max_servers: 1,
+        ..AcpMcpAttenuationPolicy::default()
+    };
+    let backend =
+        Arc::new(InMemoryAcpBackend::new().with_mcp_attenuation(session_authority, policy));
+    let mut server = AcpServer::new(Arc::clone(&backend));
+    let (mut client_w, server_r) = tokio::io::duplex(64 * 1024);
+    let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+    let mut client_r = BufReader::new(client_r);
+    let serving = tokio::spawn(async move {
+        server
+            .serve(BufReader::new(server_r), server_w)
+            .await
+            .unwrap();
+    });
+
+    send_rpc(
+        &mut client_w,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+    )
+    .await;
+    let _ = read_rpc(&mut client_r).await;
+
+    send_rpc(
+        &mut client_w,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "session/new",
+            "params": { "cwd": "/workspace/original" }
+        }),
+    )
+    .await;
+    let created = read_rpc(&mut client_r).await;
+    let sid = created["result"]["sessionId"].as_str().unwrap().to_owned();
+    assert_eq!(created["result"]["branchId"], json!(1));
+    assert_eq!(created["result"]["leaseEpoch"], json!(1));
+
+    let invalid_transport = json!([
+        { "type": "acp", "name": "bad", "url": "https://example.com", "headers": [] }
+    ]);
+    let exceeds_policy_limit = json!([
+        { "name": "first", "command": "mcp-one", "args": [], "env": [] },
+        { "name": "second", "command": "mcp-two", "args": [], "env": [] }
+    ]);
+
+    // 1. Invalid `mcpServers` on `session/load` must fail closed without mutating lease/branch/cwd.
+    for (req_id, bad_mcp) in [(3, &invalid_transport), (4, &exceeds_policy_limit)] {
+        send_rpc(
+            &mut client_w,
+            json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "session/load",
+                "params": {
+                    "sessionId": sid,
+                    "branchId": 99,
+                    "cwd": "/workspace/mutated",
+                    "mcpServers": bad_mcp
+                }
+            }),
+        )
+        .await;
+        let err = read_rpc(&mut client_r).await;
+        assert_eq!(
+            err["error"]["code"],
+            json!(oms_frontend_acp::protocol::ERR_INVALID_PARAMS),
+            "load req_id={req_id}: {err}"
+        );
+    }
+
+    // 2. Invalid `mcpServers` on `session/fork` must fail closed without creating an orphan session.
+    for (req_id, bad_mcp) in [(5, &invalid_transport), (6, &exceeds_policy_limit)] {
+        send_rpc(
+            &mut client_w,
+            json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "method": "session/fork",
+                "params": {
+                    "sessionId": sid,
+                    "label": "orphan-attempt",
+                    "mcpServers": bad_mcp
+                }
+            }),
+        )
+        .await;
+        let err = read_rpc(&mut client_r).await;
+        assert_eq!(
+            err["error"]["code"],
+            json!(oms_frontend_acp::protocol::ERR_INVALID_PARAMS),
+            "fork req_id={req_id}: {err}"
+        );
+    }
+
+    // Inspect session list: only the original session exists with completely unmutated state!
+    send_rpc(
+        &mut client_w,
+        json!({ "jsonrpc": "2.0", "id": 7, "method": "session/list", "params": {} }),
+    )
+    .await;
+    let list_resp = read_rpc(&mut client_r).await;
+    let sessions = list_resp["result"]["sessions"].as_array().unwrap();
+    assert_eq!(sessions.len(), 1, "no orphan fork may exist: {list_resp}");
+    assert_eq!(sessions[0]["sessionId"], json!(sid));
+    assert_eq!(sessions[0]["branchId"], json!(1));
+    assert_eq!(sessions[0]["leaseEpoch"], json!(1));
+    assert_eq!(sessions[0]["cwd"], json!("/workspace/original"));
+
+    // 3. Valid `mcpServers` on `session/load` and `session/fork` succeed cleanly.
+    let valid_mcp = json!([{ "name": "docs", "command": "mcp-docs", "args": [], "env": [] }]);
+    send_rpc(
+        &mut client_w,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "session/load",
+            "params": {
+                "sessionId": sid,
+                "cwd": "/workspace/updated",
+                "mcpServers": valid_mcp
+            }
+        }),
+    )
+    .await;
+    let load_ok = read_rpc(&mut client_r).await;
+    assert_eq!(load_ok["result"]["loaded"], json!(true));
+    assert_eq!(load_ok["result"]["leaseEpoch"], json!(2));
+    assert_eq!(
+        backend
+            .mcp_attenuation_report(&sid)
+            .await
+            .unwrap()
+            .accepted
+            .len(),
+        1
+    );
+
+    send_rpc(
+        &mut client_w,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "session/fork",
+            "params": {
+                "sessionId": sid,
+                "mcpServers": valid_mcp
+            }
+        }),
+    )
+    .await;
+    let fork_ok = read_rpc(&mut client_r).await;
+    let forked_sid = fork_ok["result"]["sessionId"].as_str().unwrap().to_owned();
+    assert_eq!(forked_sid, "session:2");
+    assert_eq!(
+        backend
+            .mcp_attenuation_report(&forked_sid)
+            .await
+            .unwrap()
+            .accepted
+            .len(),
+        1
+    );
+
+    drop(client_w);
+    serving.await.unwrap();
+}
+
+#[tokio::test]
+async fn unsupported_backend_mcp_servers_fail_closed_without_mutating_or_creating_sessions() {
+    struct CountingNoMcpBackend {
+        created: AtomicUsize,
+        loaded: AtomicUsize,
+        forked: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl AcpSessionBackend for CountingNoMcpBackend {
+        async fn new_session(
+            &self,
+            _params: NewSessionParams,
+        ) -> Result<NewSessionResult, AcpError> {
+            self.created.fetch_add(1, Ordering::SeqCst);
+            Ok(NewSessionResult {
+                session_id: "sess-1".to_owned(),
+                branch_id: 1,
+                lease_epoch: 1,
+            })
+        }
+
+        async fn load_session(
+            &self,
+            params: LoadSessionParams,
+        ) -> Result<LoadSessionResult, AcpError> {
+            self.loaded.fetch_add(1, Ordering::SeqCst);
+            Ok(LoadSessionResult {
+                session_id: params.session_id,
+                branch_id: 1,
+                lease_epoch: 2,
+                loaded: true,
+            })
+        }
+
+        async fn fork_session(
+            &self,
+            params: ForkSessionParams,
+        ) -> Result<ForkSessionResult, AcpError> {
+            self.forked.fetch_add(1, Ordering::SeqCst);
+            Ok(ForkSessionResult {
+                session_id: "sess-2".to_owned(),
+                parent_session_id: params.session_id,
+                branch_id: 2,
+                lease_epoch: 1,
+            })
+        }
+
+        async fn prompt(
+            &self,
+            _params: PromptParams,
+            _event_tx: tokio::sync::mpsc::Sender<oms_contracts::EngineEvent>,
+        ) -> Result<PromptResult, AcpError> {
+            Ok(PromptResult {
+                stop_reason: "end_turn".to_owned(),
+                run_id: 1,
+                turn_id: 1,
+            })
+        }
+
+        async fn steer(&self, params: SteeringParams) -> Result<SteeringResult, AcpError> {
+            Ok(SteeringResult {
+                accepted: true,
+                session_id: params.session_id,
+                run_id: 1,
+            })
+        }
+
+        async fn cancel(&self, params: CancelParams) -> Result<CancelResult, AcpError> {
+            Ok(CancelResult {
+                cancelled: true,
+                session_id: params.session_id,
+            })
+        }
+    }
+
+    let backend = Arc::new(CountingNoMcpBackend {
+        created: AtomicUsize::new(0),
+        loaded: AtomicUsize::new(0),
+        forked: AtomicUsize::new(0),
+    });
+
+    let valid_entry = json!({ "name": "docs", "command": "mcp-docs", "args": [], "env": [] });
+    let malformed_entry =
+        json!({ "type": "acp", "name": "bad", "url": "https://example.com", "headers": [] });
+
+    // Direct default trait checks fail closed on non-empty mcpServers (valid or malformed).
+    assert!(
+        backend
+            .configure_session_mcp_servers("sess-1", Vec::new())
+            .await
+            .is_ok()
+    );
+    assert!(matches!(
+        backend
+            .configure_session_mcp_servers("sess-1", vec![valid_entry.clone()])
+            .await,
+        Err(AcpError::InvalidParams(_))
+    ));
+    assert!(matches!(
+        backend
+            .configure_session_mcp_servers("sess-1", vec![malformed_entry.clone()])
+            .await,
+        Err(AcpError::InvalidParams(_))
+    ));
+    assert!(matches!(
+        backend
+            .resume_session(ResumeSessionParams {
+                session_id: "sess-1".to_owned(),
+                branch_id: None,
+                cwd: None,
+                mcp_servers: vec![valid_entry.clone()],
+            })
+            .await,
+        Err(AcpError::InvalidParams(_))
+    ));
+    assert_eq!(backend.loaded.load(Ordering::SeqCst), 0);
+
+    // Over stdio JSON-RPC, non-empty mcpServers fails closed BEFORE invoking backend lifecycle ops.
+    let mut server = AcpServer::new(Arc::clone(&backend));
+    let (mut client_w, server_r) = tokio::io::duplex(64 * 1024);
+    let (server_w, client_r) = tokio::io::duplex(64 * 1024);
+    let mut client_r = BufReader::new(client_r);
+    let serving = tokio::spawn(async move {
+        server
+            .serve(BufReader::new(server_r), server_w)
+            .await
+            .unwrap();
+    });
+
+    send_rpc(
+        &mut client_w,
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
+    )
+    .await;
+    let _ = read_rpc(&mut client_r).await;
+
+    for (req_id, method, params) in [
+        (2, "session/new", json!({ "mcpServers": [valid_entry] })),
+        (
+            3,
+            "session/load",
+            json!({ "sessionId": "sess-1", "mcpServers": [valid_entry] }),
+        ),
+        (
+            4,
+            "session/load",
+            json!({ "sessionId": "sess-1", "mcpServers": [malformed_entry] }),
+        ),
+        (
+            5,
+            "session/fork",
+            json!({ "sessionId": "sess-1", "mcpServers": [valid_entry] }),
+        ),
+        (
+            6,
+            "session/fork",
+            json!({ "sessionId": "sess-1", "mcpServers": [malformed_entry] }),
+        ),
+        (
+            7,
+            "session/resume",
+            json!({ "sessionId": "sess-1", "mcpServers": [valid_entry] }),
+        ),
+    ] {
+        send_rpc(
+            &mut client_w,
+            json!({ "jsonrpc": "2.0", "id": req_id, "method": method, "params": params }),
+        )
+        .await;
+        let err = read_rpc(&mut client_r).await;
+        assert_eq!(
+            err["error"]["code"],
+            json!(oms_frontend_acp::protocol::ERR_INVALID_PARAMS),
+            "{method} req_id={req_id}: {err}"
+        );
+    }
+    assert_eq!(backend.created.load(Ordering::SeqCst), 0);
+    assert_eq!(backend.loaded.load(Ordering::SeqCst), 0);
+    assert_eq!(backend.forked.load(Ordering::SeqCst), 0);
+
+    // Empty / omitted `mcpServers` continues to work cleanly on minimal backends.
+    for (req_id, method, params) in [
+        (8, "session/new", json!({ "mcpServers": [] })),
+        (9, "session/load", json!({ "sessionId": "sess-1" })),
+        (10, "session/fork", json!({ "sessionId": "sess-1" })),
+        (11, "session/resume", json!({ "sessionId": "sess-1" })),
+    ] {
+        send_rpc(
+            &mut client_w,
+            json!({ "jsonrpc": "2.0", "id": req_id, "method": method, "params": params }),
+        )
+        .await;
+        let resp = read_rpc(&mut client_r).await;
+        assert!(resp["result"].is_object(), "{method}: {resp}");
+    }
+    assert_eq!(backend.created.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.loaded.load(Ordering::SeqCst), 2);
+    assert_eq!(backend.forked.load(Ordering::SeqCst), 1);
+
+    drop(client_w);
+    serving.await.unwrap();
+}
+
+#[test]
+fn client_profile_elicitation_capabilities_require_true_or_object() {
+    let base_caps = AcpClientCapabilities::default();
+
+    // Only `true` or JSON objects enable `elicitation.form` / `elicitation.url`.
+    for enabled_value in [json!(true), json!({}), json!({ "supported": true })] {
+        let params = json!({
+            "clientCapabilities": {
+                "elicitation": {
+                    "form": enabled_value,
+                    "url": enabled_value
+                }
+            }
+        });
+        let profile = AcpClientProfile::from_initialize_json(base_caps.clone(), &params);
+        assert!(profile.elicitation.form, "{enabled_value}");
+        assert!(profile.elicitation.url, "{enabled_value}");
+    }
+
+    // Non-object, non-true JSON values MUST fail closed to `false`.
+    for disabled_value in [
+        json!(null),
+        json!(false),
+        json!(0),
+        json!(1),
+        json!(""),
+        json!("true"),
+        json!([]),
+    ] {
+        let params = json!({
+            "clientCapabilities": {
+                "elicitation": {
+                    "form": disabled_value,
+                    "url": disabled_value
+                }
+            }
+        });
+        let profile = AcpClientProfile::from_initialize_json(base_caps.clone(), &params);
+        assert!(!profile.elicitation.form, "{disabled_value}");
+        assert!(!profile.elicitation.url, "{disabled_value}");
+    }
+}
+
+#[test]
+fn confined_image_resolver_enforces_rfc8089_file_uri_authority() {
+    let dir = TempDirGuard::create("image-rfc8089-authority");
+    let root_img = dir.path.join("sample.png");
+    fs::write(&root_img, b"ROOT_PNG").unwrap();
+
+    // Create `<workspace>/host/sample.png` so a workspace-relative interpretation of
+    // `file://host/sample.png` would actually find a real file if authority validation failed.
+    let host_subdir = dir.path.join("host");
+    fs::create_dir_all(&host_subdir).unwrap();
+    fs::write(host_subdir.join("sample.png"), b"HOST_SUBDIR_PNG").unwrap();
+
+    let resolver = ConfinedWorkspaceImageResolver::new(&dir.path).unwrap();
+
+    // Empty authority (`file:///...`) and `localhost` authority (`file://localhost/...`) succeed.
+    let (mime_empty, bytes_empty) = resolver
+        .resolve_image_uri(&path_to_file_uri(&root_img), 1024)
+        .unwrap();
+    assert_eq!(mime_empty, "image/png");
+    assert_eq!(bytes_empty, b"ROOT_PNG");
+
+    let localhost_uri = path_to_localhost_file_uri(&root_img);
+    let (mime_local, bytes_local) = resolver.resolve_image_uri(&localhost_uri, 1024).unwrap();
+    assert_eq!(mime_local, "image/png");
+    assert_eq!(bytes_local, b"ROOT_PNG");
+
+    let upper_localhost_uri = localhost_uri.replacen("file://localhost", "file://LOCALHOST", 1);
+    let (_, bytes_upper) = resolver
+        .resolve_image_uri(&upper_localhost_uri, 1024)
+        .unwrap();
+    assert_eq!(bytes_upper, b"ROOT_PNG");
+
+    // Non-empty non-localhost authorities, missing path slashes, ports, userinfo, and UNC fail.
+    let raw_abs_path = root_img.to_string_lossy().replace('\\', "/");
+    let leading_slash_path = if raw_abs_path.starts_with('/') {
+        raw_abs_path
+    } else {
+        format!("/{raw_abs_path}")
+    };
+    let rejected_uris = [
+        "file://host/sample.png".to_owned(),
+        "file://sample.png".to_owned(),
+        "file://attacker.invalid/sample.png".to_owned(),
+        format!("file://127.0.0.1{leading_slash_path}"),
+        format!("file://localhost:8080{leading_slash_path}"),
+        format!("file://user@localhost{leading_slash_path}"),
+        "file://localhost".to_owned(),
+        "file://localhost//attacker.invalid/share/img.png".to_owned(),
+        "file:////attacker.invalid/share/img.png".to_owned(),
+        "file://\\\\attacker.invalid\\share\\img.png".to_owned(),
+        "file:///\\\\attacker.invalid\\share\\img.png".to_owned(),
+    ];
+    for rejected in rejected_uris {
+        assert!(
+            resolver.resolve_image_uri(&rejected, 1024).is_err(),
+            "expected RFC 8089 authority validation to reject `{rejected}`"
+        );
+    }
+
+    drop(resolver);
 }
