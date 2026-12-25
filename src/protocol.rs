@@ -1,6 +1,8 @@
 //! Agent Client Protocol (ACP) JSON-RPC 2.0 DTOs and `EngineEvent` → `session/update` mapping
 //! (RFC-0001 §4.4 Slot 6).
 
+mod session;
+
 use oms_contracts::{
     ContentBlock, EffectLifecycleState, EngineEvent, HostUiRequest, ProviderFinishReason,
     ToolOutcome,
@@ -8,6 +10,22 @@ use oms_contracts::{
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
 use thiserror::Error;
+
+pub use self::session::{
+    ACP_CONFIG_MODE_ID, ACP_CONFIG_MODEL_ID, ACP_CONFIG_THINKING_ID, ACP_DEFAULT_MODE_ID,
+    ACP_PLAN_MODE_ID, ACP_TERMINAL_AUTH_FLAG, AcpAuthCapabilities, AcpAuthMethod,
+    AcpAvailableCommand, AcpAvailableCommandInput, AcpCapabilityFlag, AcpClientProfile,
+    AcpConfigSelectOption, AcpConfigValue, AcpCostTelemetry, AcpElicitationCapabilities,
+    AcpMcpCapabilities, AcpPromptUsage, AcpSessionCapabilities, AcpSessionConfigOption,
+    AcpSessionInfo, AcpSessionMode, AcpSessionModeState, AcpSessionStateSnapshot,
+    AcpTerminalAuthArgs, AuthenticateParams, AuthenticateResult, CloseSessionParams,
+    CloseSessionResult, DEFAULT_SESSION_LIST_PAGE_SIZE, ListSessionsParams, ListSessionsResult,
+    MAX_AUTH_METHODS, MAX_AVAILABLE_COMMANDS, MAX_ENV_VAR_NAME_LEN, MAX_SESSION_LIST_PAGE_SIZE,
+    ResumeSessionParams, ResumeSessionResult, SetSessionConfigOptionParams,
+    SetSessionConfigOptionResult, SetSessionModeParams, SetSessionModeResult,
+    build_standard_config_options, format_thinking_config_value, parse_thinking_config_value,
+    prepare_terminal_auth_args, validate_env_var_name, validate_model_selector,
+};
 
 /// JSON-RPC version string mandated by JSON-RPC 2.0.
 pub const JSONRPC_VERSION: &str = "2.0";
@@ -80,7 +98,7 @@ impl AcpError {
 }
 
 /// JSON-RPC 2.0 request/response identifier.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum JsonRpcId {
     Number(i64),
@@ -217,6 +235,10 @@ pub struct AcpAgentCapabilities {
     pub fork_session: bool,
     pub steering: bool,
     pub prompt_capabilities: PromptCapabilities,
+    #[serde(default)]
+    pub session_capabilities: AcpSessionCapabilities,
+    #[serde(default)]
+    pub mcp_capabilities: AcpMcpCapabilities,
 }
 
 impl Default for AcpAgentCapabilities {
@@ -227,8 +249,10 @@ impl Default for AcpAgentCapabilities {
             steering: true,
             prompt_capabilities: PromptCapabilities {
                 embedded_context: true,
-                image: false,
+                image: true,
             },
+            session_capabilities: AcpSessionCapabilities::default(),
+            mcp_capabilities: AcpMcpCapabilities::default(),
         }
     }
 }
@@ -246,12 +270,16 @@ pub struct InitializeParams {
 }
 
 /// Result for `initialize`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InitializeResult {
     pub protocol_version: u32,
     pub agent_info: AgentInfo,
     pub agent_capabilities: AcpAgentCapabilities,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub auth_methods: Vec<AcpAuthMethod>,
+    #[serde(default, rename = "_meta", skip_serializing_if = "Option::is_none")]
+    pub meta: Option<Value>,
 }
 
 /// Parameters for `session/new`.
@@ -325,19 +353,35 @@ pub struct AcpEmbeddedResource {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mime_type: Option<String>,
 }
 
 /// Content item inside `session/prompt`.
 ///
-/// Accepts plain `text` blocks, both the flat (`{type: "resource", uri, text}`) and standard
-/// nested (`{type: "resource", resource: {uri, text, mimeType?}}`) embedded-resource forms, and
+/// Accepts plain `text` blocks, `image` blocks (`data`/`uri` + `mimeType`), both the flat
+/// (`{type: "resource", uri, text}`) and standard nested
+/// (`{type: "resource", resource: {uri, text?, blob?, mimeType?}}`) embedded-resource forms, and
 /// `resource_link` blocks (`{type: "resource_link", uri, name?, title?, description?}`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AcpPromptContent {
     Text {
         text: String,
+    },
+    Image {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data: Option<String>,
+        #[serde(
+            default,
+            rename = "mimeType",
+            alias = "mime_type",
+            skip_serializing_if = "Option::is_none"
+        )]
+        mime_type: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        uri: Option<String>,
     },
     Resource {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -383,6 +427,7 @@ impl PromptParams {
         for item in &self.prompt {
             match item {
                 AcpPromptContent::Text { text } => parts.push(text.clone()),
+                AcpPromptContent::Image { .. } => {}
                 AcpPromptContent::Resource {
                     uri,
                     text,
@@ -391,6 +436,12 @@ impl PromptParams {
                     if let Some(embedded) = resource {
                         if let Some(body) = embedded.text.as_deref().filter(|val| !val.is_empty()) {
                             parts.push(body.to_owned());
+                        } else if embedded.blob.is_some()
+                            && embedded.mime_type.as_deref().is_some_and(|mime| {
+                                mime.trim().to_ascii_lowercase().starts_with("image/")
+                            })
+                        {
+                            // Image blobs are decoded via `decode_prompt_images` into `ContentBlock::ImageRef`.
                         } else if !embedded.uri.is_empty() {
                             parts.push(embedded.uri.clone());
                         }
@@ -538,6 +589,30 @@ pub enum SessionUpdate {
     },
     HostUiRequest {
         request: HostUiRequest,
+    },
+    CurrentModeUpdate {
+        #[serde(rename = "currentModeId")]
+        current_mode_id: String,
+    },
+    ConfigOptionUpdate {
+        #[serde(rename = "configOptions")]
+        config_options: Vec<AcpSessionConfigOption>,
+    },
+    AvailableCommandsUpdate {
+        #[serde(rename = "availableCommands")]
+        available_commands: Vec<AcpAvailableCommand>,
+    },
+    SessionInfoUpdate {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(default, rename = "updatedAt", skip_serializing_if = "Option::is_none")]
+        updated_at: Option<String>,
+    },
+    UsageUpdate {
+        size: u64,
+        used: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cost: Option<AcpCostTelemetry>,
     },
     Warning {
         code: String,

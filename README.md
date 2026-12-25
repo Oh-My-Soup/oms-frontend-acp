@@ -19,7 +19,7 @@ oms-next acp
 - Tool calls that need approval are denied. Pass `--auto-approve` to approve them all instead.
 - Messages are newline-delimited. Send `initialize` first.
 
-Supported methods: `initialize`, `session/new`, `session/load`, `session/fork`, `session/prompt`, `session/cancel` and `_session/steering`. Progress arrives as `session/update` notifications.
+Supported methods: `initialize`, `authenticate`, `session/new`, `session/load`, `session/list`, `session/resume`, `session/fork`, `session/close`, `session/set_mode`, `session/set_config_option`, `session/prompt`, `session/cancel`, and `_session/steering`. Bidirectional client requests (`session/request_permission`, `elicitation/create`, `fs/*`, `terminal/*`) and `session/update` notifications (`available_commands_update`, `current_mode_update`, `config_option_update`, `usage_update`, tool/message/thought streams) flow over the same newline-delimited JSON-RPC 2.0 channel.
 
 ## Development
 

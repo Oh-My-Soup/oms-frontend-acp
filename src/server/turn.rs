@@ -1,14 +1,20 @@
-//! One `session/prompt` turn: its updates, its result and requests to cancel it.
+//! One `session/prompt` turn: slash-command dispatch, event streaming, per-prompt usage
+//! telemetry, and cancellation handling.
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use oms_contracts::EngineEvent;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
 use super::{AcpSessionBackend, line_io::send_json_line, run_backend_call, to_outcome};
-use crate::protocol::{
-    CancelParams, JsonRpcError, JsonRpcNotification, PromptParams, map_engine_event_to_acp,
+use crate::{
+    commands::{AcpSlashCommandOutcome, parse_slash_command},
+    protocol::{
+        AcpError, AcpPromptContent, AcpPromptUsage, AcpTextChunk, CancelParams, JsonRpcError,
+        JsonRpcNotification, PromptParams, SessionUpdate, SessionUpdateNotification,
+        map_engine_event_to_acp,
+    },
 };
 
 /// What the server knows of a turn. The reader of requests and the turn share it.
@@ -61,29 +67,180 @@ impl TurnState {
     }
 }
 
-/// Run the prompt and send its events as `session/update` notifications. All of them are sent
-/// before this returns the result.
+/// Emit a single `session/update` notification over `out_tx`.
+pub(super) async fn send_session_update(
+    out_tx: &mpsc::Sender<String>,
+    session_id: &str,
+    update: SessionUpdate,
+) -> Result<(), AcpError> {
+    let notif = SessionUpdateNotification {
+        session_id: session_id.to_owned(),
+        update,
+    };
+    let params = serde_json::to_value(&notif).unwrap_or(Value::Null);
+    let frame = JsonRpcNotification::new("session/update", params);
+    send_json_line(out_tx, &frame).await
+}
+
+/// Run the prompt (dispatching ACP slash commands first when applicable) and send its events
+/// and usage telemetry before returning the JSON-RPC result.
 pub(super) async fn run_turn<B: AcpSessionBackend + 'static>(
     backend: Arc<B>,
-    params: PromptParams,
+    mut params: PromptParams,
     state: Arc<TurnState>,
     out_tx: mpsc::Sender<String>,
 ) -> Result<Value, JsonRpcError> {
+    let session_id = params.session_id.clone();
+
+    // Check ACP slash-command dispatch when the prompt carries no image blocks and begins with `/`.
+    let has_images = params.prompt.iter().any(|block| {
+        matches!(block, AcpPromptContent::Image { .. })
+            || matches!(
+                block,
+                AcpPromptContent::Resource {
+                    resource: Some(embedded),
+                    ..
+                } if embedded.blob.is_some()
+                    && embedded
+                        .mime_type
+                        .as_deref()
+                        .is_some_and(|mime| mime.trim().to_ascii_lowercase().starts_with("image/"))
+            )
+    });
+    let combined = params.combined_text();
+    if !has_images {
+        if let Some(parsed) = parse_slash_command(&combined) {
+            let dispatch_backend = Arc::clone(&backend);
+            let dispatch_sid = session_id.clone();
+            let outcome = run_backend_call(async move {
+                dispatch_backend
+                    .dispatch_slash_command(&dispatch_sid, &parsed.name, &parsed.args)
+                    .await
+            })
+            .await
+            .map_err(|error| error.to_json_rpc_error())?;
+
+            match outcome {
+                AcpSlashCommandOutcome::NotHandled => {}
+                AcpSlashCommandOutcome::Consumed {
+                    output,
+                    updates,
+                    usage,
+                } => {
+                    for update in updates {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "a closed writer means the client disconnected; the response handles teardown"
+                        )]
+                        let _ = send_session_update(&out_tx, &session_id, update).await;
+                    }
+                    if let Some(text) = output.filter(|val| !val.is_empty()) {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "a closed writer means the client disconnected"
+                        )]
+                        let _ = send_session_update(
+                            &out_tx,
+                            &session_id,
+                            SessionUpdate::AgentMessageChunk {
+                                content: AcpTextChunk {
+                                    kind: "text".to_owned(),
+                                    text,
+                                },
+                            },
+                        )
+                        .await;
+                    }
+                    let mut payload = json!({
+                        "stopReason": "end_turn",
+                        "runId": 0,
+                        "turnId": 0,
+                    });
+                    if let Some(usage) = usage {
+                        emit_usage_notification_if_sized(&out_tx, &session_id, &usage).await;
+                        attach_usage(&mut payload, &usage);
+                    }
+                    return Ok(payload);
+                }
+                AcpSlashCommandOutcome::ResidualPrompt {
+                    prompt_text,
+                    updates,
+                } => {
+                    for update in updates {
+                        #[expect(
+                            clippy::let_underscore_must_use,
+                            reason = "a closed writer means the client disconnected"
+                        )]
+                        let _ = send_session_update(&out_tx, &session_id, update).await;
+                    }
+                    params.prompt = vec![AcpPromptContent::Text { text: prompt_text }];
+                    params.text = None;
+                }
+            }
+        }
+    }
+
     let (event_tx, event_rx) = mpsc::channel::<EngineEvent>(64);
     let forwarder = tokio::spawn(forward_events(
         Arc::clone(&backend),
-        params.session_id.clone(),
+        session_id.clone(),
         state,
         event_rx,
-        out_tx,
+        out_tx.clone(),
     ));
-    let result = run_backend_call(async move { backend.prompt(params, event_tx).await }).await;
+    let prompt_backend = Arc::clone(&backend);
+    let result =
+        run_backend_call(async move { prompt_backend.prompt(params, event_tx).await }).await;
     #[expect(
         clippy::let_underscore_must_use,
         reason = "the forwarder only relays updates; the prompt result is reported regardless"
     )]
     let _ = forwarder.await;
-    to_outcome(result)
+
+    let prompt_result = match result {
+        Ok(res) => res,
+        Err(error) => return Err(error.to_json_rpc_error()),
+    };
+
+    let mut wire_value = to_outcome(Ok(prompt_result.clone()))?;
+    let usage = backend
+        .take_prompt_usage(&session_id, prompt_result.run_id, prompt_result.turn_id)
+        .await;
+    if let Some(usage) = usage {
+        emit_usage_notification_if_sized(&out_tx, &session_id, &usage).await;
+        attach_usage(&mut wire_value, &usage);
+    }
+    Ok(wire_value)
+}
+
+async fn emit_usage_notification_if_sized(
+    out_tx: &mpsc::Sender<String>,
+    session_id: &str,
+    usage: &AcpPromptUsage,
+) {
+    if let Some(size) = usage.context_window_size {
+        let used = usage.context_window_used.unwrap_or(usage.total_tokens);
+        #[expect(
+            clippy::let_underscore_must_use,
+            reason = "a closed writer means the client disconnected"
+        )]
+        let _ = send_session_update(
+            out_tx,
+            session_id,
+            SessionUpdate::UsageUpdate {
+                size,
+                used,
+                cost: usage.cost.clone(),
+            },
+        )
+        .await;
+    }
+}
+
+fn attach_usage(payload: &mut Value, usage: &AcpPromptUsage) {
+    if let (Some(obj), Ok(usage_val)) = (payload.as_object_mut(), serde_json::to_value(usage)) {
+        obj.insert("usage".to_owned(), usage_val);
+    }
 }
 
 async fn forward_events<B: AcpSessionBackend>(

@@ -1,0 +1,183 @@
+//! Backend port trait invoked by [`crate::server::AcpServer`] to execute ACP session operations.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use oms_contracts::EngineEvent;
+use serde_json::Value;
+use tokio::sync::mpsc;
+
+use super::client_channel::AcpClientChannel;
+use crate::{
+    commands::AcpSlashCommandOutcome,
+    protocol::{
+        AcpAuthMethod, AcpAvailableCommand, AcpClientProfile, AcpError, AcpPromptUsage,
+        AcpSessionStateSnapshot, AuthenticateParams, AuthenticateResult, CancelParams,
+        CancelResult, CloseSessionParams, CloseSessionResult, ERR_METHOD_NOT_FOUND,
+        ForkSessionParams, ForkSessionResult, ListSessionsParams, ListSessionsResult,
+        LoadSessionParams, LoadSessionResult, NewSessionParams, NewSessionResult, PromptParams,
+        PromptResult, ResumeSessionParams, ResumeSessionResult, SetSessionConfigOptionParams,
+        SetSessionConfigOptionResult, SetSessionModeParams, SetSessionModeResult, SteeringParams,
+        SteeringResult,
+    },
+};
+
+/// Backend port invoked by [`crate::server::AcpServer`] to execute ACP session operations against
+/// an OMS runtime.
+///
+/// All Wave 2 methods provide backwards-compatible default implementations so Wave 1 backends
+/// implementing only the core 6 methods continue to compile and run unmodified.
+#[async_trait]
+pub trait AcpSessionBackend: Send + Sync {
+    async fn new_session(&self, params: NewSessionParams) -> Result<NewSessionResult, AcpError>;
+    async fn load_session(&self, params: LoadSessionParams) -> Result<LoadSessionResult, AcpError>;
+    async fn fork_session(&self, params: ForkSessionParams) -> Result<ForkSessionResult, AcpError>;
+    /// Run a turn. Events go to `event_tx` in order, the first one only after [`Self::cancel`] can
+    /// stop the turn. If `event_tx` is closed, the client is gone and the turn should end.
+    async fn prompt(
+        &self,
+        params: PromptParams,
+        event_tx: mpsc::Sender<EngineEvent>,
+    ) -> Result<PromptResult, AcpError>;
+    async fn steer(&self, params: SteeringParams) -> Result<SteeringResult, AcpError>;
+    async fn cancel(&self, params: CancelParams) -> Result<CancelResult, AcpError>;
+
+    /// Called by [`crate::server::AcpServer::serve`] with the live bidirectional
+    /// [`AcpClientChannel`] before processing inbound frames, enabling interactive
+    /// `session/request_permission`, `fs/*`, `terminal/*`, and `elicitation/create` requests.
+    async fn attach_client_channel(&self, _channel: Arc<AcpClientChannel>) {}
+
+    /// Notified when `initialize` succeeds with the negotiated [`AcpClientProfile`].
+    async fn on_initialize(&self, _profile: AcpClientProfile) {}
+
+    /// Return the non-secret authentication methods advertised in `initialize.authMethods`.
+    async fn auth_methods(&self, profile: &AcpClientProfile) -> Vec<AcpAuthMethod> {
+        AcpAuthMethod::defaults(profile.auth.terminal)
+    }
+
+    /// Execute ACP `authenticate` for an advertised `methodId` (never returning raw credentials).
+    async fn authenticate(
+        &self,
+        params: AuthenticateParams,
+    ) -> Result<AuthenticateResult, AcpError> {
+        Ok(AuthenticateResult {
+            authenticated: true,
+            method_id: params.method_id,
+            method_type: None,
+        })
+    }
+
+    /// Execute ACP `session/list`.
+    async fn list_sessions(
+        &self,
+        _params: ListSessionsParams,
+    ) -> Result<ListSessionsResult, AcpError> {
+        Err(AcpError::Rpc {
+            code: ERR_METHOD_NOT_FOUND,
+            message: "method not supported by backend: `session/list`".to_owned(),
+        })
+    }
+
+    /// Execute ACP `session/resume` (defaults to delegating to [`Self::load_session`]).
+    async fn resume_session(
+        &self,
+        params: ResumeSessionParams,
+    ) -> Result<ResumeSessionResult, AcpError> {
+        let loaded = self
+            .load_session(LoadSessionParams {
+                session_id: params.session_id.clone(),
+                branch_id: params.branch_id,
+                cwd: params.cwd,
+            })
+            .await?;
+        if !params.mcp_servers.is_empty() {
+            self.configure_session_mcp_servers(&loaded.session_id, params.mcp_servers)
+                .await?;
+        }
+        Ok(ResumeSessionResult {
+            session_id: loaded.session_id,
+            resolved_session_id: None,
+            workspace_handle: None,
+            branch_id: loaded.branch_id,
+            lease_epoch: loaded.lease_epoch,
+            resumed: loaded.loaded,
+            modes: None,
+            config_options: Vec::new(),
+        })
+    }
+
+    /// Execute ACP `session/close`.
+    async fn close_session(
+        &self,
+        _params: CloseSessionParams,
+    ) -> Result<CloseSessionResult, AcpError> {
+        Err(AcpError::Rpc {
+            code: ERR_METHOD_NOT_FOUND,
+            message: "method not supported by backend: `session/close`".to_owned(),
+        })
+    }
+
+    /// Execute ACP `session/set_mode`.
+    async fn set_session_mode(
+        &self,
+        _params: SetSessionModeParams,
+    ) -> Result<SetSessionModeResult, AcpError> {
+        Err(AcpError::Rpc {
+            code: ERR_METHOD_NOT_FOUND,
+            message: "method not supported by backend: `session/set_mode`".to_owned(),
+        })
+    }
+
+    /// Execute ACP `session/set_config_option`.
+    async fn set_session_config_option(
+        &self,
+        _params: SetSessionConfigOptionParams,
+    ) -> Result<SetSessionConfigOptionResult, AcpError> {
+        Err(AcpError::Rpc {
+            code: ERR_METHOD_NOT_FOUND,
+            message: "method not supported by backend: `session/set_config_option`".to_owned(),
+        })
+    }
+
+    /// Configure per-session attenuated `mcpServers` for `session/load` or `session/fork`.
+    async fn configure_session_mcp_servers(
+        &self,
+        _session_id: &str,
+        _mcp_servers: Vec<Value>,
+    ) -> Result<(), AcpError> {
+        Ok(())
+    }
+
+    /// Optional session state snapshot (`modes`, `configOptions`, `availableCommands`) used by
+    /// [`crate::server::AcpServer`] to enrich `session/new`, `session/load`, `session/resume`,
+    /// and `session/fork` responses and emit post-response `available_commands_update`
+    /// notifications.
+    async fn session_state_snapshot(&self, _session_id: &str) -> Option<AcpSessionStateSnapshot> {
+        None
+    }
+
+    /// Available slash commands to advertise for `session_id` via `available_commands_update`.
+    async fn available_commands(&self, _session_id: &str) -> Vec<AcpAvailableCommand> {
+        Vec::new()
+    }
+
+    /// Dispatch a parsed `/command args` invocation before running an LLM turn.
+    async fn dispatch_slash_command(
+        &self,
+        _session_id: &str,
+        _command: &str,
+        _args: &str,
+    ) -> Result<AcpSlashCommandOutcome, AcpError> {
+        Ok(AcpSlashCommandOutcome::NotHandled)
+    }
+
+    /// Optional structured per-prompt token/cost usage telemetry consumed on prompt completion.
+    async fn take_prompt_usage(
+        &self,
+        _session_id: &str,
+        _run_id: u64,
+        _turn_id: u64,
+    ) -> Option<AcpPromptUsage> {
+        None
+    }
+}
