@@ -249,7 +249,7 @@ impl Default for AcpAgentCapabilities {
             steering: true,
             prompt_capabilities: PromptCapabilities {
                 embedded_context: true,
-                image: true,
+                image: false,
             },
             session_capabilities: AcpSessionCapabilities::default(),
             mcp_capabilities: AcpMcpCapabilities::default(),

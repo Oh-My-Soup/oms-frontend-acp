@@ -37,9 +37,9 @@ use oms_frontend_acp::{
     ListSessionsParams, ListSessionsResult, LiveAcpBackend, LoadSessionParams, LoadSessionResult,
     MAX_HANDLE_STORE_FILE_BYTES, MAX_REMEMBERED_ACP_APPROVALS, MAX_REMEMBERED_ACP_BRANCHES,
     NewSessionParams, NewSessionResult, PromptParams, PromptResult, RememberedAcpApproval,
-    ResumeSessionParams, SteeringParams, SteeringResult, attenuate_mcp_servers,
-    decode_bounded_base64, decode_prompt_images, elicitation_to_host_ui_response,
-    parse_elicitation_response, prepare_terminal_auth_args, validate_env_var_name,
+    SteeringParams, SteeringResult, attenuate_mcp_servers, decode_bounded_base64,
+    decode_prompt_images, elicitation_to_host_ui_response, parse_elicitation_response,
+    prepare_terminal_auth_args, validate_env_var_name,
 };
 use oms_kernel::{CapFlags, CapabilitySet, ResourceScope};
 use oms_sdk::{FixedClock, TrustedApprovalChannel};
@@ -893,7 +893,7 @@ async fn live_permission_gate_over_stdio_enforces_allow_deny_session_remember_an
     let _ = read_rpc(&mut client_r).await;
 
     let policy = AcpPermissionPolicy {
-        timeout: Duration::from_secs(5),
+        timeout: Some(Duration::from_secs(5)),
         scope_for_allow_always: Some(ExecutionContextScope::Session {
             session_id: SessionId::new(1),
             branch_id: BranchId::new(1),
@@ -2822,7 +2822,7 @@ async fn inbound_client_response_with_wrong_jsonrpc_version_is_ignored() {
             .permission_gate_for_session(
                 "session:1",
                 AcpPermissionPolicy {
-                    timeout: Duration::from_secs(5),
+                    timeout: Some(Duration::from_secs(5)),
                     ..AcpPermissionPolicy::default()
                 },
             )
@@ -3770,19 +3770,26 @@ async fn invalid_mcp_servers_on_load_and_fork_leave_session_state_unmutated_and_
 }
 
 #[tokio::test]
-async fn unsupported_backend_mcp_servers_fail_closed_without_mutating_or_creating_sessions() {
+async fn sessions_with_mcp_servers_open_with_a_warning_if_the_backend_has_no_mcp() {
     struct CountingNoMcpBackend {
         created: AtomicUsize,
         loaded: AtomicUsize,
         forked: AtomicUsize,
+        warnings: std::sync::Mutex<Vec<String>>,
     }
 
     #[async_trait]
     impl AcpSessionBackend for CountingNoMcpBackend {
+        async fn on_session_warning(&self, session_id: &str, warning: &str) {
+            assert!(warning.contains("MCP"), "{warning}");
+            self.warnings.lock().unwrap().push(session_id.to_owned());
+        }
+
         async fn new_session(
             &self,
-            _params: NewSessionParams,
+            params: NewSessionParams,
         ) -> Result<NewSessionResult, AcpError> {
+            assert_eq!(params.mcp_servers, Vec::<Value>::new());
             self.created.fetch_add(1, Ordering::SeqCst);
             Ok(NewSessionResult {
                 session_id: "sess-1".to_owned(),
@@ -3849,45 +3856,13 @@ async fn unsupported_backend_mcp_servers_fail_closed_without_mutating_or_creatin
         created: AtomicUsize::new(0),
         loaded: AtomicUsize::new(0),
         forked: AtomicUsize::new(0),
+        warnings: std::sync::Mutex::new(Vec::new()),
     });
 
     let valid_entry = json!({ "name": "docs", "command": "mcp-docs", "args": [], "env": [] });
     let malformed_entry =
         json!({ "type": "acp", "name": "bad", "url": "https://example.com", "headers": [] });
 
-    // Direct default trait checks fail closed on non-empty mcpServers (valid or malformed).
-    assert!(
-        backend
-            .configure_session_mcp_servers("sess-1", Vec::new())
-            .await
-            .is_ok()
-    );
-    assert!(matches!(
-        backend
-            .configure_session_mcp_servers("sess-1", vec![valid_entry.clone()])
-            .await,
-        Err(AcpError::InvalidParams(_))
-    ));
-    assert!(matches!(
-        backend
-            .configure_session_mcp_servers("sess-1", vec![malformed_entry.clone()])
-            .await,
-        Err(AcpError::InvalidParams(_))
-    ));
-    assert!(matches!(
-        backend
-            .resume_session(ResumeSessionParams {
-                session_id: "sess-1".to_owned(),
-                branch_id: None,
-                cwd: None,
-                mcp_servers: vec![valid_entry.clone()],
-            })
-            .await,
-        Err(AcpError::InvalidParams(_))
-    ));
-    assert_eq!(backend.loaded.load(Ordering::SeqCst), 0);
-
-    // Over stdio JSON-RPC, non-empty mcpServers fails closed BEFORE invoking backend lifecycle ops.
     let mut server = AcpServer::new(Arc::clone(&backend));
     let (mut client_w, server_r) = tokio::io::duplex(64 * 1024);
     let (server_w, client_r) = tokio::io::duplex(64 * 1024);
@@ -3904,7 +3879,13 @@ async fn unsupported_backend_mcp_servers_fail_closed_without_mutating_or_creatin
         json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
     )
     .await;
-    let _ = read_rpc(&mut client_r).await;
+    let init = read_rpc(&mut client_r).await;
+    let advertised = &init["result"]["agentCapabilities"];
+    assert_eq!(advertised["promptCapabilities"]["image"], json!(false));
+    assert_eq!(
+        advertised["mcpCapabilities"],
+        json!({ "stdio": false, "http": false, "sse": false })
+    );
 
     for (req_id, method, params) in [
         (2, "session/new", json!({ "mcpServers": [valid_entry] })),
@@ -3939,18 +3920,15 @@ async fn unsupported_backend_mcp_servers_fail_closed_without_mutating_or_creatin
             json!({ "jsonrpc": "2.0", "id": req_id, "method": method, "params": params }),
         )
         .await;
-        let err = read_rpc(&mut client_r).await;
-        assert_eq!(
-            err["error"]["code"],
-            json!(oms_frontend_acp::protocol::ERR_INVALID_PARAMS),
-            "{method} req_id={req_id}: {err}"
-        );
+        let resp = read_rpc(&mut client_r).await;
+        assert!(resp["result"].is_object(), "{method} {req_id}: {resp}");
     }
-    assert_eq!(backend.created.load(Ordering::SeqCst), 0);
-    assert_eq!(backend.loaded.load(Ordering::SeqCst), 0);
-    assert_eq!(backend.forked.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        *backend.warnings.lock().unwrap(),
+        ["sess-1", "sess-1", "sess-1", "sess-2", "sess-2", "sess-1"]
+    );
 
-    // Empty / omitted `mcpServers` continues to work cleanly on minimal backends.
+    // Without `mcpServers` there is nothing to warn about.
     for (req_id, method, params) in [
         (8, "session/new", json!({ "mcpServers": [] })),
         (9, "session/load", json!({ "sessionId": "sess-1" })),
@@ -3965,9 +3943,10 @@ async fn unsupported_backend_mcp_servers_fail_closed_without_mutating_or_creatin
         let resp = read_rpc(&mut client_r).await;
         assert!(resp["result"].is_object(), "{method}: {resp}");
     }
-    assert_eq!(backend.created.load(Ordering::SeqCst), 1);
-    assert_eq!(backend.loaded.load(Ordering::SeqCst), 2);
-    assert_eq!(backend.forked.load(Ordering::SeqCst), 1);
+    assert_eq!(backend.created.load(Ordering::SeqCst), 2);
+    assert_eq!(backend.loaded.load(Ordering::SeqCst), 5);
+    assert_eq!(backend.forked.load(Ordering::SeqCst), 3);
+    assert_eq!(backend.warnings.lock().unwrap().len(), 6);
 
     drop(client_w);
     serving.await.unwrap();
@@ -4036,6 +4015,10 @@ async fn post_fork_mcp_configuration_failure_closes_orphaned_fork_and_propagates
                 });
             }
             self.inner.close_session(params).await
+        }
+
+        fn mcp_capabilities(&self) -> oms_frontend_acp::AcpMcpCapabilities {
+            self.inner.mcp_capabilities()
         }
 
         async fn validate_session_mcp_servers(

@@ -342,8 +342,9 @@ impl Default for AcpSessionCapabilities {
     }
 }
 
-/// MCP transport capabilities advertised inside `agentCapabilities.mcpCapabilities`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// MCP transport capabilities advertised inside `agentCapabilities.mcpCapabilities`. None by
+/// default.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AcpMcpCapabilities {
     #[serde(default)]
@@ -354,13 +355,10 @@ pub struct AcpMcpCapabilities {
     pub sse: bool,
 }
 
-impl Default for AcpMcpCapabilities {
-    fn default() -> Self {
-        Self {
-            stdio: true,
-            http: true,
-            sse: true,
-        }
+impl AcpMcpCapabilities {
+    /// Whether any MCP transport is supported.
+    pub const fn has_any(&self) -> bool {
+        self.stdio || self.http || self.sse
     }
 }
 

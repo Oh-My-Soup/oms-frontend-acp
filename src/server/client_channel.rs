@@ -8,6 +8,7 @@
 
 use std::{
     collections::BTreeMap,
+    future::Future,
     sync::{
         Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -29,6 +30,17 @@ pub const MAX_PENDING_CLIENT_REQUESTS: usize = 256;
 
 /// Default timeout applied to server-to-client JSON-RPC requests (`CS-37`).
 pub const DEFAULT_CLIENT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Await `answer`, at most for `limit` if there is one. Returns `None` if the time ran out.
+pub(crate) async fn within_limit<F: Future>(
+    limit: Option<Duration>,
+    answer: F,
+) -> Option<F::Output> {
+    match limit {
+        Some(limit) => tokio::time::timeout(limit, answer).await.ok(),
+        None => Some(answer.await),
+    }
+}
 
 type PendingResponder = oneshot::Sender<Result<Value, JsonRpcError>>;
 
@@ -135,7 +147,7 @@ impl AcpClientChannel {
     }
 
     /// Send a correlated server-to-client JSON-RPC 2.0 request and await the IDE response,
-    /// bounded by `timeout`.
+    /// bounded by `timeout`. `None` waits until the client answers or disconnects.
     ///
     /// On timeout, removes the pending waiter and emits a best-effort `$/cancel_request`
     /// notification so the IDE can dismiss any open dialog cleanly.
@@ -143,8 +155,9 @@ impl AcpClientChannel {
         &self,
         method: &str,
         params: Value,
-        timeout: Duration,
+        timeout: impl Into<Option<Duration>> + Send,
     ) -> Result<Value, AcpError> {
+        let timeout = timeout.into();
         if self.is_closed() {
             return Err(AcpError::Io("ACP client connection is closed".to_owned()));
         }
@@ -184,25 +197,25 @@ impl AcpClientChannel {
             return Err(error);
         }
 
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(Ok(value))) => {
+        match within_limit(timeout, rx).await {
+            Some(Ok(Ok(value))) => {
                 guard.disarm();
                 Ok(value)
             }
-            Ok(Ok(Err(rpc_error))) => {
+            Some(Ok(Err(rpc_error))) => {
                 guard.disarm();
                 Err(AcpError::Rpc {
                     code: rpc_error.code,
                     message: rpc_error.message,
                 })
             }
-            Ok(Err(_)) => {
+            Some(Err(_)) => {
                 guard.disarm();
                 Err(AcpError::Io(
                     "ACP client closed before answering request".to_owned(),
                 ))
             }
-            Err(_) => {
+            None => {
                 self.lock_pending().remove(&req_id);
                 guard.disarm();
                 let cancel =
@@ -213,8 +226,7 @@ impl AcpClientChannel {
                 )]
                 let _ = send_json_line(&self.out_tx, &cancel).await;
                 Err(AcpError::Io(format!(
-                    "ACP client request `{method}` timed out after {}ms",
-                    timeout.as_millis()
+                    "ACP client request `{method}` timed out"
                 )))
             }
         }

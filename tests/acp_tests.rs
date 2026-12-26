@@ -266,9 +266,10 @@ impl AcpPermissionResponder for MockResponder {
             MockResponderMode::Return(value) => Ok(value.clone()),
             MockResponderMode::Delay(delay) => {
                 tokio::time::sleep(*delay).await;
-                Ok(Some(
-                    json!({ "outcome": { "outcome": "selected", "optionId": "allow_once" } }),
-                ))
+                Ok(Some(json!({
+                    "approvalId": "acp-appr-1",
+                    "outcome": { "outcome": "selected", "optionId": "allow_once" },
+                })))
             }
             MockResponderMode::Error => Err(AcpBridgeError::Transport("broken pipe".to_owned())),
         }
@@ -295,6 +296,26 @@ fn make_approval_req(severity: ApprovalSeverity, caps: Vec<CapabilitySpec>) -> A
         },
         speculation_class: SpeculationClass::None,
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn default_permission_gate_waits_for_a_client_that_answers_after_ten_minutes() {
+    let gate = AcpPermissionGate::new(
+        Arc::new(MockResponder {
+            mode: MockResponderMode::Delay(Duration::from_secs(600)),
+        }),
+        AcpPermissionPolicy::default(),
+    );
+
+    let decision = gate
+        .request_approval(make_approval_req(ApprovalSeverity::Medium, vec![]))
+        .await
+        .unwrap();
+
+    assert!(
+        matches!(decision, ApprovalDecision::ApprovedOnce { .. }),
+        "{decision:?}"
+    );
 }
 
 #[tokio::test]
@@ -348,7 +369,7 @@ async fn permission_gate_fails_closed_on_missing_malformed_timeout_error_and_hig
             mode: MockResponderMode::Delay(Duration::from_millis(200)),
         }),
         AcpPermissionPolicy {
-            timeout: Duration::from_millis(25),
+            timeout: Some(Duration::from_millis(25)),
             ..AcpPermissionPolicy::default()
         },
     );

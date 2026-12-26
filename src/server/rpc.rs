@@ -18,11 +18,13 @@ use crate::protocol::{
 
 /// Enrich a `session/new|load|resume|fork` wire response with optional `modes` and `configOptions`,
 /// send the response FIRST, and then emit `available_commands_update` if commands are advertised.
+/// `warning` goes to the backend once the session is open.
 pub(super) async fn finish_session_bootstrap<B, T>(
     backend: Arc<B>,
     out_tx: mpsc::Sender<String>,
     req_id: Option<JsonRpcId>,
     result: Result<T, AcpError>,
+    warning: Option<String>,
     session_id_of: impl FnOnce(&T) -> String,
 ) where
     B: AcpSessionBackend + 'static,
@@ -31,6 +33,19 @@ pub(super) async fn finish_session_bootstrap<B, T>(
     match result {
         Ok(value) => {
             let sid = session_id_of(&value);
+            if let Some(warning) = warning {
+                let backend = Arc::clone(&backend);
+                let sid = sid.clone();
+                #[expect(
+                    clippy::let_underscore_must_use,
+                    reason = "the session is open, and a failed warning must not take it away"
+                )]
+                let _ = run_backend_call(async move {
+                    backend.on_session_warning(&sid, &warning).await;
+                    Ok(())
+                })
+                .await;
+            }
             let snapshot = match run_backend_call({
                 let backend = Arc::clone(&backend);
                 let sid = sid.clone();

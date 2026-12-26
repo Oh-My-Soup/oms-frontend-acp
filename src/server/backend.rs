@@ -13,9 +13,9 @@ use crate::{
     images::DecodedPromptImage,
     mcp::validate_mcp_servers,
     protocol::{
-        AcpAuthMethod, AcpAvailableCommand, AcpClientProfile, AcpError, AcpPromptUsage,
-        AcpSessionStateSnapshot, AuthenticateParams, AuthenticateResult, CancelParams,
-        CancelResult, CloseSessionParams, CloseSessionResult, ERR_METHOD_NOT_FOUND,
+        AcpAuthMethod, AcpAvailableCommand, AcpClientProfile, AcpError, AcpMcpCapabilities,
+        AcpPromptUsage, AcpSessionStateSnapshot, AuthenticateParams, AuthenticateResult,
+        CancelParams, CancelResult, CloseSessionParams, CloseSessionResult, ERR_METHOD_NOT_FOUND,
         ForkSessionParams, ForkSessionResult, ListSessionsParams, ListSessionsResult,
         LoadSessionParams, LoadSessionResult, NewSessionParams, NewSessionResult, PromptParams,
         PromptResult, ResumeSessionParams, ResumeSessionResult, SetSessionConfigOptionParams,
@@ -52,6 +52,24 @@ pub trait AcpSessionBackend: Send + Sync {
 
     /// Notified when `initialize` succeeds with the negotiated [`AcpClientProfile`].
     async fn on_initialize(&self, _profile: AcpClientProfile) {}
+
+    /// The MCP transports that this backend connects for a session. They are advertised in
+    /// `initialize`.
+    ///
+    /// Defaults to none. The server then opens a session without the `mcpServers` of the client
+    /// and reports that through [`Self::on_session_warning`].
+    fn mcp_capabilities(&self) -> AcpMcpCapabilities {
+        AcpMcpCapabilities::default()
+    }
+
+    /// Whether images of a prompt reach the model. Advertised in `initialize`, `false` by default.
+    fn supports_images(&self) -> bool {
+        false
+    }
+
+    /// Called when `session_id` was opened without something that the client asked for. The host
+    /// decides where to show `warning`. It must not go to stdout, which carries the protocol.
+    async fn on_session_warning(&self, _session_id: &str, _warning: &str) {}
 
     /// Return the non-secret authentication methods advertised in `initialize.authMethods`.
     ///
@@ -153,9 +171,8 @@ pub trait AcpSessionBackend: Send + Sync {
     /// Validate per-session `mcpServers` BEFORE creating or mutating session state during
     /// `session/new`, `session/load`, `session/resume`, or `session/fork`.
     ///
-    /// Fails closed on any non-empty `mcpServers` list by default (`CS-34`) so backends that do
-    /// not implement MCP attenuation reject malformed or unsupported `mcpServers` without leaving
-    /// behind orphaned or mutated sessions.
+    /// Only called if [`Self::mcp_capabilities`] names a transport. Fails closed on any non-empty
+    /// list by default (`CS-34`), so a backend cannot advertise MCP without connecting it.
     async fn validate_session_mcp_servers(&self, mcp_servers: &[Value]) -> Result<(), AcpError> {
         if mcp_servers.is_empty() {
             return Ok(());
@@ -169,7 +186,8 @@ pub trait AcpSessionBackend: Send + Sync {
     /// Configure per-session attenuated `mcpServers` for `session/load`, `session/resume`, or
     /// `session/fork`.
     ///
-    /// Fails closed on any non-empty `mcpServers` list by default (`CS-34`).
+    /// Only called if [`Self::mcp_capabilities`] names a transport. Fails closed on any non-empty
+    /// list by default (`CS-34`).
     async fn configure_session_mcp_servers(
         &self,
         _session_id: &str,

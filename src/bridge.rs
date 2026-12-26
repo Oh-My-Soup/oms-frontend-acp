@@ -36,7 +36,7 @@ pub use self::{
         LiveAcpBackend, MAX_CLIENT_BRIDGE_FILE_BYTES, MAX_CLIENT_BRIDGE_TERMINAL_BYTES,
     },
 };
-use crate::protocol::AcpClientCapabilities;
+use crate::{protocol::AcpClientCapabilities, server::within_limit};
 
 /// Errors raised by [`AcpClientBridge`] capability attenuation or delegated execution.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -123,8 +123,9 @@ pub trait AcpPermissionResponder: Send + Sync {
 /// Security policy governing [`AcpPermissionGate`] fail-closed behavior (`R16`).
 #[derive(Debug, Clone)]
 pub struct AcpPermissionPolicy {
-    /// Maximum time to wait for an IDE permission response before failing closed.
-    pub timeout: Duration,
+    /// Longest wait for an IDE permission response before failing closed. `None` (default) waits
+    /// until the client answers, cancels the turn, or disconnects.
+    pub timeout: Option<Duration>,
     /// When `true` (default), `ApprovalSeverity::Critical` requests fail closed immediately.
     pub block_critical_severity: bool,
     /// When `true` (default), high-risk destructive operations (networked `ProcessSpawn`,
@@ -137,7 +138,7 @@ pub struct AcpPermissionPolicy {
 impl Default for AcpPermissionPolicy {
     fn default() -> Self {
         Self {
-            timeout: Duration::from_secs(30),
+            timeout: None,
             block_critical_severity: true,
             block_high_risk_destructive: true,
             scope_for_allow_always: None,
@@ -436,27 +437,27 @@ impl TrustedApprovalChannel for AcpPermissionGate {
             options: options.clone(),
         };
 
-        // 2. Bounded timeout; missing/error/timeout ALL fail closed.
-        match tokio::time::timeout(
+        // 3. Missing/error/timeout ALL fail closed.
+        match within_limit(
             self.policy.timeout,
             self.responder.request_permission(wire_req),
         )
         .await
         {
-            Ok(Ok(Some(raw_response))) => {
+            Some(Ok(Some(raw_response))) => {
                 Ok(self.parse_ide_response(&raw_response, &options, &req))
             }
-            Ok(Ok(None)) => Ok(ApprovalDecision::Denied {
+            Some(Ok(None)) => Ok(ApprovalDecision::Denied {
                 reason: "missing IDE permission response (fail-closed)".to_owned(),
                 hard_denial: false,
                 decided_at_unix_ms: self.clock.now_unix_ms(),
             }),
-            Ok(Err(err)) => Ok(ApprovalDecision::Denied {
+            Some(Err(err)) => Ok(ApprovalDecision::Denied {
                 reason: format!("IDE permission transport failed (fail-closed): {err}"),
                 hard_denial: false,
                 decided_at_unix_ms: self.clock.now_unix_ms(),
             }),
-            Err(_) => Ok(ApprovalDecision::Denied {
+            None => Ok(ApprovalDecision::Denied {
                 reason: "IDE permission request timed out (fail-closed)".to_owned(),
                 hard_denial: false,
                 decided_at_unix_ms: self.clock.now_unix_ms(),

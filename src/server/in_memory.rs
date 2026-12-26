@@ -38,13 +38,14 @@ use crate::{
     protocol::{
         ACP_CONFIG_MODE_ID, ACP_CONFIG_MODEL_ID, ACP_CONFIG_THINKING_ID, ACP_DEFAULT_MODE_ID,
         ACP_PLAN_MODE_ID, AcpAuthMethod, AcpAvailableCommand, AcpClientProfile, AcpConfigValue,
-        AcpError, AcpPromptUsage, AcpSessionInfo, AcpSessionStateSnapshot, AuthenticateParams,
-        AuthenticateResult, CancelParams, CancelResult, CloseSessionParams, CloseSessionResult,
-        ForkSessionParams, ForkSessionResult, ListSessionsParams, ListSessionsResult,
-        LoadSessionParams, LoadSessionResult, NewSessionParams, NewSessionResult, PromptParams,
-        PromptResult, ResumeSessionParams, ResumeSessionResult, SetSessionConfigOptionParams,
-        SetSessionConfigOptionResult, SetSessionModeParams, SetSessionModeResult, SteeringParams,
-        SteeringResult, parse_thinking_config_value, validate_model_selector,
+        AcpError, AcpMcpCapabilities, AcpPromptUsage, AcpSessionInfo, AcpSessionStateSnapshot,
+        AuthenticateParams, AuthenticateResult, CancelParams, CancelResult, CloseSessionParams,
+        CloseSessionResult, ForkSessionParams, ForkSessionResult, ListSessionsParams,
+        ListSessionsResult, LoadSessionParams, LoadSessionResult, NewSessionParams,
+        NewSessionResult, PromptParams, PromptResult, ResumeSessionParams, ResumeSessionResult,
+        SetSessionConfigOptionParams, SetSessionConfigOptionResult, SetSessionModeParams,
+        SetSessionModeResult, SteeringParams, SteeringResult, parse_thinking_config_value,
+        validate_model_selector,
     },
 };
 
@@ -803,6 +804,18 @@ impl AcpSessionBackend for InMemoryAcpBackend {
             config_options,
             current_mode_id: mode_changed,
         })
+    }
+
+    fn mcp_capabilities(&self) -> AcpMcpCapabilities {
+        AcpMcpCapabilities {
+            stdio: true,
+            http: true,
+            sse: true,
+        }
+    }
+
+    fn supports_images(&self) -> bool {
+        true
     }
 
     async fn validate_session_mcp_servers(&self, mcp_servers: &[Value]) -> Result<(), AcpError> {

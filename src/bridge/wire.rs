@@ -34,13 +34,14 @@ use crate::{
     commands::AcpSlashCommandOutcome,
     images::DecodedPromptImage,
     protocol::{
-        AcpAuthMethod, AcpAvailableCommand, AcpClientProfile, AcpError, AcpPromptUsage,
-        AcpSessionStateSnapshot, AuthenticateParams, AuthenticateResult, CancelParams,
-        CancelResult, CloseSessionParams, CloseSessionResult, ForkSessionParams, ForkSessionResult,
-        ListSessionsParams, ListSessionsResult, LoadSessionParams, LoadSessionResult,
-        NewSessionParams, NewSessionResult, PromptParams, PromptResult, ResumeSessionParams,
-        ResumeSessionResult, SetSessionConfigOptionParams, SetSessionConfigOptionResult,
-        SetSessionModeParams, SetSessionModeResult, SteeringParams, SteeringResult,
+        AcpAuthMethod, AcpAvailableCommand, AcpClientProfile, AcpError, AcpMcpCapabilities,
+        AcpPromptUsage, AcpSessionStateSnapshot, AuthenticateParams, AuthenticateResult,
+        CancelParams, CancelResult, CloseSessionParams, CloseSessionResult, ForkSessionParams,
+        ForkSessionResult, ListSessionsParams, ListSessionsResult, LoadSessionParams,
+        LoadSessionResult, NewSessionParams, NewSessionResult, PromptParams, PromptResult,
+        ResumeSessionParams, ResumeSessionResult, SetSessionConfigOptionParams,
+        SetSessionConfigOptionResult, SetSessionModeParams, SetSessionModeResult, SteeringParams,
+        SteeringResult,
     },
     server::{AcpClientChannel, AcpSessionBackend, DEFAULT_CLIENT_REQUEST_TIMEOUT},
 };
@@ -56,15 +57,16 @@ pub const MAX_CLIENT_BRIDGE_TERMINAL_BYTES: usize = 2 * 1024 * 1024;
 pub struct AcpWirePermissionResponder {
     channel: Arc<AcpClientChannel>,
     session_id: String,
-    timeout: Duration,
+    timeout: Option<Duration>,
 }
 
 impl AcpWirePermissionResponder {
-    /// Construct a wire permission responder bound to `(channel, session_id)`.
+    /// Construct a wire permission responder bound to `(channel, session_id)`. Without a
+    /// `timeout` it waits until the client answers or disconnects.
     pub fn new(
         channel: Arc<AcpClientChannel>,
         session_id: impl Into<String>,
-        timeout: Duration,
+        timeout: Option<Duration>,
     ) -> Self {
         Self {
             channel,
@@ -520,6 +522,18 @@ impl<B: AcpSessionBackend + 'static> AcpSessionBackend for LiveAcpBackend<B> {
 
     async fn on_initialize(&self, profile: AcpClientProfile) {
         self.inner.on_initialize(profile).await;
+    }
+
+    fn mcp_capabilities(&self) -> AcpMcpCapabilities {
+        self.inner.mcp_capabilities()
+    }
+
+    fn supports_images(&self) -> bool {
+        self.inner.supports_images()
+    }
+
+    async fn on_session_warning(&self, session_id: &str, warning: &str) {
+        self.inner.on_session_warning(session_id, warning).await;
     }
 
     async fn auth_methods(&self, profile: &AcpClientProfile) -> Vec<AcpAuthMethod> {

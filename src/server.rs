@@ -18,6 +18,7 @@ use tokio::{
     task::JoinHandle,
 };
 
+pub(crate) use self::client_channel::within_limit;
 pub use self::{
     backend::AcpSessionBackend,
     client_channel::{
@@ -340,10 +341,8 @@ impl<B: AcpSessionBackend> AcpServer<B> {
         B: 'static,
     {
         self.check_initialized()?;
-        let params: NewSessionParams = parse_optional_params(req.params)?;
-        if !params.mcp_servers.is_empty() {
-            validate_mcp_servers(&params.mcp_servers).map_err(|error| error.to_json_rpc_error())?;
-        }
+        let mut params: NewSessionParams = parse_optional_params(req.params)?;
+        let warning = self.drop_unusable_mcp_servers(&mut params.mcp_servers)?;
         let backend = Arc::clone(&self.backend);
         let out_tx = out_tx.clone();
         Ok(tokio::spawn(async move {
@@ -359,8 +358,10 @@ impl<B: AcpSessionBackend> AcpServer<B> {
                 }
             })
             .await;
-            finish_session_bootstrap(backend, out_tx, req.id, res, |val| val.session_id.clone())
-                .await;
+            finish_session_bootstrap(backend, out_tx, req.id, res, warning, |val| {
+                val.session_id.clone()
+            })
+            .await;
         }))
     }
 
@@ -373,11 +374,9 @@ impl<B: AcpSessionBackend> AcpServer<B> {
         B: 'static,
     {
         self.check_initialized()?;
-        let extra_mcp = extract_optional_mcp_servers(&req.params)?;
+        let mut extra_mcp = extract_optional_mcp_servers(&req.params)?;
         let params: LoadSessionParams = parse_params(req.params)?;
-        if !extra_mcp.is_empty() {
-            validate_mcp_servers(&extra_mcp).map_err(|error| error.to_json_rpc_error())?;
-        }
+        let warning = self.drop_unusable_mcp_servers(&mut extra_mcp)?;
         let backend = Arc::clone(&self.backend);
         let out_tx = out_tx.clone();
         Ok(tokio::spawn(async move {
@@ -397,8 +396,10 @@ impl<B: AcpSessionBackend> AcpServer<B> {
                 }
             })
             .await;
-            finish_session_bootstrap(backend, out_tx, req.id, res, |val| val.session_id.clone())
-                .await;
+            finish_session_bootstrap(backend, out_tx, req.id, res, warning, |val| {
+                val.session_id.clone()
+            })
+            .await;
         }))
     }
 
@@ -411,10 +412,8 @@ impl<B: AcpSessionBackend> AcpServer<B> {
         B: 'static,
     {
         self.check_initialized()?;
-        let params: ResumeSessionParams = parse_params(req.params)?;
-        if !params.mcp_servers.is_empty() {
-            validate_mcp_servers(&params.mcp_servers).map_err(|error| error.to_json_rpc_error())?;
-        }
+        let mut params: ResumeSessionParams = parse_params(req.params)?;
+        let warning = self.drop_unusable_mcp_servers(&mut params.mcp_servers)?;
         let backend = Arc::clone(&self.backend);
         let out_tx = out_tx.clone();
         Ok(tokio::spawn(async move {
@@ -430,8 +429,10 @@ impl<B: AcpSessionBackend> AcpServer<B> {
                 }
             })
             .await;
-            finish_session_bootstrap(backend, out_tx, req.id, res, |val| val.session_id.clone())
-                .await;
+            finish_session_bootstrap(backend, out_tx, req.id, res, warning, |val| {
+                val.session_id.clone()
+            })
+            .await;
         }))
     }
 
@@ -444,11 +445,9 @@ impl<B: AcpSessionBackend> AcpServer<B> {
         B: 'static,
     {
         self.check_initialized()?;
-        let extra_mcp = extract_optional_mcp_servers(&req.params)?;
+        let mut extra_mcp = extract_optional_mcp_servers(&req.params)?;
         let params: ForkSessionParams = parse_params(req.params)?;
-        if !extra_mcp.is_empty() {
-            validate_mcp_servers(&extra_mcp).map_err(|error| error.to_json_rpc_error())?;
-        }
+        let warning = self.drop_unusable_mcp_servers(&mut extra_mcp)?;
         let backend = Arc::clone(&self.backend);
         let out_tx = out_tx.clone();
         Ok(tokio::spawn(async move {
@@ -480,8 +479,10 @@ impl<B: AcpSessionBackend> AcpServer<B> {
                 }
             })
             .await;
-            finish_session_bootstrap(backend, out_tx, req.id, res, |val| val.session_id.clone())
-                .await;
+            finish_session_bootstrap(backend, out_tx, req.id, res, warning, |val| {
+                val.session_id.clone()
+            })
+            .await;
         }))
     }
 
@@ -745,6 +746,32 @@ impl<B: AcpSessionBackend> AcpServer<B> {
         }
     }
 
+    /// Check `servers` if the backend connects MCP servers. Otherwise empty the list and return a
+    /// warning for the host.
+    ///
+    /// Editors send the servers of the user with every session, so a backend without MCP must
+    /// still open it.
+    fn drop_unusable_mcp_servers(
+        &self,
+        servers: &mut Vec<Value>,
+    ) -> Result<Option<String>, JsonRpcError> {
+        if servers.is_empty() {
+            return Ok(None);
+        }
+
+        if self.backend.mcp_capabilities().has_any() {
+            validate_mcp_servers(servers).map_err(|error| error.to_json_rpc_error())?;
+            return Ok(None);
+        }
+
+        let warning = format!(
+            "The ACP client sent {} MCP server(s). They are not connected, because this agent does not support MCP servers from the client.",
+            servers.len()
+        );
+        servers.clear();
+        Ok(Some(warning))
+    }
+
     async fn dispatch(
         &mut self,
         req: JsonRpcRequest,
@@ -833,10 +860,13 @@ impl<B: AcpSessionBackend> AcpServer<B> {
         })
         .await
         .map_err(|error| error.to_json_rpc_error())?;
+        let mut agent_capabilities = self.agent_capabilities.clone();
+        agent_capabilities.prompt_capabilities.image = self.backend.supports_images();
+        agent_capabilities.mcp_capabilities = self.backend.mcp_capabilities();
         let result = InitializeResult {
             protocol_version: ACP_PROTOCOL_VERSION,
             agent_info: self.agent_info.clone(),
-            agent_capabilities: self.agent_capabilities.clone(),
+            agent_capabilities,
             auth_methods: validated_methods.clone(),
             meta: Some(json!({ "steering": { "supported": true } })),
         };
