@@ -14,9 +14,9 @@ version_range = "^0.1.0"
 protocol_range = "^0.1.0"
 negotiated_features = [
     "acp_jsonrpc_2_0",
-    "session_load",
-    "session_fork",
-    "live_steering",
-    "fail_closed_permission_gate",
     "attenuated_client_bridge",
+    "fail_closed_permission_gate",
+    "live_steering",
+    "session_fork",
+    "session_load",
 ]

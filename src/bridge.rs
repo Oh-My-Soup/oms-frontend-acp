@@ -1,24 +1,42 @@
-//! Fail-closed [`AcpPermissionGate`] (`R16`) and attenuated [`AcpClientBridge`] (`§7.7`)
-//! enforcing `oms_kernel::delegate_capabilities` so IDE-delegated FS/terminal operations
-//! strictly satisfy `G_bridge ⊆ G_session`.
+//! Fail-closed [`AcpPermissionGate`] (`R16`), epoch-fenced [`AcpSessionApprovalMemory`],
+//! structured form [`AcpFormElicitor`], live wire wiring ([`AcpLiveWiring`], [`LiveAcpBackend`]),
+//! and attenuated [`AcpClientBridge`] (`R13`) enforcing `oms_kernel::delegate_capabilities` so
+//! IDE-delegated FS/terminal operations strictly satisfy `G_bridge ⊆ G_session`.
 
-use std::{
-    sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
-};
+mod approval_memory;
+mod elicitation;
+mod wire;
+
+use std::{sync::Arc, time::Duration};
 
 use async_trait::async_trait;
 use oms_contracts::{
-    ApprovalDecision, ApprovalRequest, ApprovalSeverity, CapabilitySpec, ExecutionContextScope,
-    RelativeResourcePath,
+    ApprovalDecision, ApprovalRequest, ApprovalSeverity, BranchId, CapabilitySpec,
+    ExecutionContextScope, RelativeResourcePath, SessionId,
 };
 use oms_kernel::{CapFlags, CapabilitySet, KernelError, ResourceScope, delegate_capabilities};
-use oms_sdk::{SdkError, TrustedApprovalChannel};
+use oms_sdk::{Clock, SdkError, SystemClock, TrustedApprovalChannel};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::protocol::AcpClientCapabilities;
+pub use self::{
+    approval_memory::{
+        AcpSessionApprovalMemory, MAX_REMEMBERED_ACP_APPROVALS, MAX_REMEMBERED_ACP_BRANCHES,
+        RememberedAcpApproval, compute_acp_approval_fingerprint, is_request_allow_cacheable,
+    },
+    elicitation::{
+        AcpElicitationOutcome, AcpElicitationProperty, AcpElicitationRequest, AcpElicitationSchema,
+        AcpFormElicitor, MAX_ELICITATION_MESSAGE_BYTES, MAX_ELICITATION_PROPERTIES,
+        elicitation_to_host_ui_response, elicitation_wire_params, host_ui_request_to_elicitation,
+        parse_elicitation_response,
+    },
+    wire::{
+        AcpLiveWiring, AcpWireClientTransport, AcpWireFormElicitor, AcpWirePermissionResponder,
+        LiveAcpBackend, MAX_CLIENT_BRIDGE_FILE_BYTES, MAX_CLIENT_BRIDGE_TERMINAL_BYTES,
+    },
+};
+use crate::{protocol::AcpClientCapabilities, server::within_limit};
 
 /// Errors raised by [`AcpClientBridge`] capability attenuation or delegated execution.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -105,8 +123,9 @@ pub trait AcpPermissionResponder: Send + Sync {
 /// Security policy governing [`AcpPermissionGate`] fail-closed behavior (`R16`).
 #[derive(Debug, Clone)]
 pub struct AcpPermissionPolicy {
-    /// Maximum time to wait for an IDE permission response before failing closed.
-    pub timeout: Duration,
+    /// Longest wait for an IDE permission response before failing closed. `None` (default) waits
+    /// until the client answers, cancels the turn, or disconnects.
+    pub timeout: Option<Duration>,
     /// When `true` (default), `ApprovalSeverity::Critical` requests fail closed immediately.
     pub block_critical_severity: bool,
     /// When `true` (default), high-risk destructive operations (networked `ProcessSpawn`,
@@ -119,7 +138,7 @@ pub struct AcpPermissionPolicy {
 impl Default for AcpPermissionPolicy {
     fn default() -> Self {
         Self {
-            timeout: Duration::from_secs(30),
+            timeout: None,
             block_critical_severity: true,
             block_high_risk_destructive: true,
             scope_for_allow_always: None,
@@ -133,14 +152,54 @@ impl Default for AcpPermissionPolicy {
 /// - High-risk destructive operations & critical severity fail closed (`hard_denial = true`).
 /// - Missing response, timeout, transport error, or malformed JSON response ALL fail closed (`Denied`).
 /// - Unrecognized `optionId` or unknown `outcome` fails closed (`Denied`).
+/// - `allow_always` and `reject_always` decisions are remembered strictly per `(session_id,
+///   branch_id, capability_fingerprint)` fenced by `(lease_epoch, policy_epoch, capability_epoch)`
+///   in [`AcpSessionApprovalMemory`], with denials always dominating allows (`R13`, `R16`).
 pub struct AcpPermissionGate {
     responder: Arc<dyn AcpPermissionResponder>,
     policy: AcpPermissionPolicy,
+    approval_memory: Arc<AcpSessionApprovalMemory>,
+    clock: Arc<dyn Clock>,
 }
 
 impl AcpPermissionGate {
     pub fn new(responder: Arc<dyn AcpPermissionResponder>, policy: AcpPermissionPolicy) -> Self {
-        Self { responder, policy }
+        Self::with_approval_memory(responder, policy, Arc::new(AcpSessionApprovalMemory::new()))
+    }
+
+    /// Construct an [`AcpPermissionGate`] sharing an epoch-fenced [`AcpSessionApprovalMemory`].
+    pub fn with_approval_memory(
+        responder: Arc<dyn AcpPermissionResponder>,
+        policy: AcpPermissionPolicy,
+        approval_memory: Arc<AcpSessionApprovalMemory>,
+    ) -> Self {
+        Self {
+            responder,
+            policy,
+            approval_memory,
+            clock: Arc::new(SystemClock),
+        }
+    }
+
+    /// Override the [`Clock`] used for approval decision timestamps (`CS-20`).
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
+    }
+
+    /// Access the underlying epoch-fenced [`AcpSessionApprovalMemory`].
+    pub fn approval_memory(&self) -> &Arc<AcpSessionApprovalMemory> {
+        &self.approval_memory
+    }
+
+    /// Forget every remembered approval across all branches of `session_id`.
+    pub fn forget_session_approvals(&self, session_id: SessionId) -> usize {
+        self.approval_memory.forget_session(session_id)
+    }
+
+    /// Forget every remembered approval for `(session_id, branch_id)`.
+    pub fn forget_branch_approvals(&self, session_id: SessionId, branch_id: BranchId) -> usize {
+        self.approval_memory.forget_branch(session_id, branch_id)
     }
 
     fn is_high_risk_destructive(&self, req: &ApprovalRequest) -> Option<&'static str> {
@@ -179,15 +238,13 @@ impl AcpPermissionGate {
         None
     }
 
-    fn default_options(&self, severity: ApprovalSeverity) -> Vec<AcpPermissionOption> {
+    fn default_options(&self, req: &ApprovalRequest) -> Vec<AcpPermissionOption> {
         let mut opts = vec![AcpPermissionOption {
             option_id: "allow_once".to_owned(),
             name: "Allow once".to_owned(),
             kind: AcpPermissionOptionKind::AllowOnce,
         }];
-        if matches!(severity, ApprovalSeverity::Low | ApprovalSeverity::Medium)
-            && self.policy.scope_for_allow_always.is_some()
-        {
+        if is_request_allow_cacheable(req) && self.policy.scope_for_allow_always.is_some() {
             opts.push(AcpPermissionOption {
                 option_id: "allow_always".to_owned(),
                 name: "Allow for scope".to_owned(),
@@ -199,6 +256,11 @@ impl AcpPermissionGate {
             name: "Reject".to_owned(),
             kind: AcpPermissionOptionKind::RejectOnce,
         });
+        opts.push(AcpPermissionOption {
+            option_id: "reject_always".to_owned(),
+            name: "Always reject".to_owned(),
+            kind: AcpPermissionOptionKind::RejectAlways,
+        });
         opts
     }
 
@@ -208,7 +270,7 @@ impl AcpPermissionGate {
         offered: &[AcpPermissionOption],
         req: &ApprovalRequest,
     ) -> ApprovalDecision {
-        let now = now_unix_ms();
+        let now = self.clock.now_unix_ms();
 
         // Bind the IDE response strictly to the exact pending `approval_id` (`R16`).
         let camel_id = raw.get("approvalId").and_then(Value::as_str);
@@ -295,6 +357,9 @@ impl AcpPermissionGate {
                     },
                     AcpPermissionOptionKind::AllowAlways => {
                         if let Some(scope) = &self.policy.scope_for_allow_always {
+                            if is_request_allow_cacheable(req) {
+                                self.approval_memory.remember_allow(req, scope.clone());
+                            }
                             ApprovalDecision::ApprovedForScope {
                                 binding: req.binding.clone(),
                                 scope: scope.clone(),
@@ -312,11 +377,14 @@ impl AcpPermissionGate {
                         hard_denial: false,
                         decided_at_unix_ms: now,
                     },
-                    AcpPermissionOptionKind::RejectAlways => ApprovalDecision::Denied {
-                        reason: "hard-denied by IDE operator".to_owned(),
-                        hard_denial: true,
-                        decided_at_unix_ms: now,
-                    },
+                    AcpPermissionOptionKind::RejectAlways => {
+                        self.approval_memory.remember_deny(req);
+                        ApprovalDecision::Denied {
+                            reason: "hard-denied by IDE operator".to_owned(),
+                            hard_denial: true,
+                            decided_at_unix_ms: now,
+                        }
+                    }
                 }
             }
             other => ApprovalDecision::Denied {
@@ -333,9 +401,9 @@ impl AcpPermissionGate {
 #[async_trait]
 impl TrustedApprovalChannel for AcpPermissionGate {
     async fn request_approval(&self, req: ApprovalRequest) -> Result<ApprovalDecision, SdkError> {
-        let now = now_unix_ms();
+        let now = self.clock.now_unix_ms();
 
-        // 1. High-risk destructive operations fail closed before even contacting the IDE.
+        // 1. High-risk destructive operations fail closed before even contacting the IDE or cache.
         if let Some(reason) = self.is_high_risk_destructive(&req) {
             return Ok(ApprovalDecision::Denied {
                 reason: format!("{reason} (fail-closed)"),
@@ -344,7 +412,23 @@ impl TrustedApprovalChannel for AcpPermissionGate {
             });
         }
 
-        let options = self.default_options(req.severity);
+        // 2. Consult epoch-fenced `(session_id, branch_id)` approval memory (`R13`, `R16`).
+        if let Some(remembered) = self.approval_memory.lookup(&req) {
+            return Ok(match remembered {
+                RememberedAcpApproval::Denied => ApprovalDecision::Denied {
+                    reason: "hard-denied by remembered IDE session policy".to_owned(),
+                    hard_denial: true,
+                    decided_at_unix_ms: now,
+                },
+                RememberedAcpApproval::Allowed { scope } => ApprovalDecision::ApprovedForScope {
+                    binding: req.binding,
+                    scope,
+                    decided_at_unix_ms: now,
+                },
+            });
+        }
+
+        let options = self.default_options(&req);
         let wire_req = AcpPermissionRequest {
             approval_id: req.approval_id.clone(),
             tool_id: req.binding.tool_id.clone(),
@@ -353,37 +437,37 @@ impl TrustedApprovalChannel for AcpPermissionGate {
             options: options.clone(),
         };
 
-        // 2. Bounded timeout; missing/error/timeout ALL fail closed.
-        match tokio::time::timeout(
+        // 3. Missing/error/timeout ALL fail closed.
+        match within_limit(
             self.policy.timeout,
             self.responder.request_permission(wire_req),
         )
         .await
         {
-            Ok(Ok(Some(raw_response))) => {
+            Some(Ok(Some(raw_response))) => {
                 Ok(self.parse_ide_response(&raw_response, &options, &req))
             }
-            Ok(Ok(None)) => Ok(ApprovalDecision::Denied {
+            Some(Ok(None)) => Ok(ApprovalDecision::Denied {
                 reason: "missing IDE permission response (fail-closed)".to_owned(),
                 hard_denial: false,
-                decided_at_unix_ms: now_unix_ms(),
+                decided_at_unix_ms: self.clock.now_unix_ms(),
             }),
-            Ok(Err(err)) => Ok(ApprovalDecision::Denied {
+            Some(Err(err)) => Ok(ApprovalDecision::Denied {
                 reason: format!("IDE permission transport failed (fail-closed): {err}"),
                 hard_denial: false,
-                decided_at_unix_ms: now_unix_ms(),
+                decided_at_unix_ms: self.clock.now_unix_ms(),
             }),
-            Err(_) => Ok(ApprovalDecision::Denied {
+            None => Ok(ApprovalDecision::Denied {
                 reason: "IDE permission request timed out (fail-closed)".to_owned(),
                 hard_denial: false,
-                decided_at_unix_ms: now_unix_ms(),
+                decided_at_unix_ms: self.clock.now_unix_ms(),
             }),
         }
     }
 }
 
 // ============================================================================
-// Attenuated ACP Client Bridge (RFC-0001 §7.7, oms_kernel::delegate_capabilities)
+// Attenuated ACP Client Bridge (RFC-0001 R13, oms_kernel::delegate_capabilities)
 // ============================================================================
 
 /// Output returned by an IDE-delegated terminal invocation.
@@ -419,7 +503,7 @@ pub trait AcpClientTransport: Send + Sync {
 }
 
 /// Attenuated IDE client bridge strictly enforcing `G_bridge ⊆ G_session` via
-/// [`oms_kernel::delegate_capabilities`] (RFC-0001 §7.7).
+/// [`oms_kernel::delegate_capabilities`] (`RFC-0001 R13`).
 pub struct AcpClientBridge {
     session_id: String,
     effective_caps: CapabilitySet,
@@ -574,14 +658,4 @@ impl AcpClientBridge {
         }
         Ok(())
     }
-}
-
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "milliseconds since the Unix epoch fit in u64 for about 584 million years"
-)]
-fn now_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| elapsed.as_millis() as u64)
 }

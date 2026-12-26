@@ -11,11 +11,16 @@ description = "Agent Client Protocol (ACP) server for OMS over stdio"
 async-trait = "0.1"
 oms-contracts = { path = "../oms-contracts/crates/oms-contracts" }
 oms-kernel = { path = "../oms-engine/crates/oms-kernel" }
+oms-platform-fs-safe = { path = "../oms-platform/crates/oms-platform-fs-safe" }
+oms-platform-user = { path = "../oms-platform/crates/oms-platform-user" }
 oms-sdk = { path = "../oms-contracts/crates/oms-sdk" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["io-util", "macros", "rt", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 
 [lints.rust]
 unreachable_pub = "warn"

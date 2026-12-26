@@ -70,10 +70,18 @@ pub(super) async fn read_message<R: AsyncBufRead + Unpin>(
     })
 }
 
-/// Parse one message. The error is the answer to it, or `None` if it must not be answered.
-pub(super) fn parse_request(text: &str) -> Result<JsonRpcRequest, Option<Box<JsonRpcResponse>>> {
-    let invalid = match serde_json::from_str(text) {
-        Ok(request) => return Ok(request),
+/// Parsed JSON-RPC 2.0 frame received from the client peer.
+#[derive(Debug, PartialEq)]
+pub(super) enum InboundFrame {
+    Request(JsonRpcRequest),
+    Response(JsonRpcResponse),
+}
+
+/// Parse one inbound message (either a client request/notification or a client response to a
+/// server-to-client request). The error is the answer to send, or `None` if it must not be answered.
+pub(super) fn parse_inbound(text: &str) -> Result<InboundFrame, Option<Box<JsonRpcResponse>>> {
+    let invalid = match serde_json::from_str::<JsonRpcRequest>(text) {
+        Ok(request) => return Ok(InboundFrame::Request(request)),
         Err(error) => error,
     };
     let refusal = |id, code, message| {
@@ -95,9 +103,11 @@ pub(super) fn parse_request(text: &str) -> Result<JsonRpcRequest, Option<Box<Jso
     })?;
     let has = |member| message.get(member).is_some();
     if !has("method") && (has("result") || has("error")) {
-        // A response. This server sends no requests, and an answer with the same ID would look
-        // like the answer to a request of the client.
-        return Err(None);
+        // A response from the client to an outbound server->client request.
+        // If malformed, drop silently rather than replying to a response.
+        return serde_json::from_value::<JsonRpcResponse>(message)
+            .map(InboundFrame::Response)
+            .map_err(|_| None);
     }
     let id = message
         .get("id")
